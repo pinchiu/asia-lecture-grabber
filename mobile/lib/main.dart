@@ -73,7 +73,18 @@ class AsiaLectureGrabberApp extends StatelessWidget {
 class HomeScreen extends StatefulWidget {
   final GrabEngine engine;
 
-  const HomeScreen({super.key, required this.engine});
+  /// 由外部注入之可更新版本通知器，供測試或上層共用同一份狀態。
+  final ValueNotifier<ReleaseInfo?>? initialUpdateNotifier;
+
+  /// 是否於啟動後靜默檢查線上更新（測試時可關閉以避免真實網路請求）。
+  final bool enableStartupUpdateCheck;
+
+  const HomeScreen({
+    super.key,
+    required this.engine,
+    this.initialUpdateNotifier,
+    this.enableStartupUpdateCheck = true,
+  });
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -82,31 +93,52 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   late final PageController _pageController;
   int _currentIndex = 0;
-  ReleaseInfo? _availableUpdate;
+
+  /// 目前可用的更新版本；`null` 代表尚未發現新版本。
+  late final ValueNotifier<ReleaseInfo?> _availableUpdate;
+
+  /// 是否由本 State 建立通知器（外部注入時由呼叫端負責釋放）。
+  bool _ownsUpdateNotifier = false;
 
   @override
   void initState() {
     super.initState();
     _pageController = PageController(initialPage: _currentIndex);
 
-    // 啟動 3 秒後背景靜默檢查是否有新版
-    Future.delayed(const Duration(seconds: 3), () async {
-      try {
-        final info = await UpdateService.checkUpdate();
-        if (mounted && info != null && info.hasUpdate) {
-          setState(() {
-            _availableUpdate = info;
-          });
-          _showBackgroundUpdatePrompt(info);
-        }
-      } catch (_) {}
-    });
+    final injected = widget.initialUpdateNotifier;
+    if (injected != null) {
+      _availableUpdate = injected;
+    } else {
+      _availableUpdate = ValueNotifier<ReleaseInfo?>(null);
+      _ownsUpdateNotifier = true;
+    }
+
+    // 啟動後於背景靜默檢查，僅更新通知器，不彈出任何干擾式對話框。
+    if (widget.enableStartupUpdateCheck) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _checkUpdateSilently();
+      });
+    }
   }
 
   @override
   void dispose() {
+    if (_ownsUpdateNotifier) {
+      _availableUpdate.dispose();
+    }
     _pageController.dispose();
     super.dispose();
+  }
+
+  /// 靜默查詢 GitHub 最新版本；失敗時完全忽略，不影響主畫面。
+  Future<void> _checkUpdateSilently() async {
+    try {
+      final info = await UpdateService.checkUpdate();
+      if (!mounted || info == null || !info.hasUpdate) return;
+      _availableUpdate.value = info;
+    } catch (_) {
+      // 啟動檢查為非必要功能，任何錯誤皆靜默略過。
+    }
   }
 
   void _onTabTapped(int index) {
@@ -127,141 +159,6 @@ class _HomeScreenState extends State<HomeScreen> {
     HapticFeedback.selectionClick();
     setState(() {
       _currentIndex = index;
-    });
-  }
-
-  void _showBackgroundUpdatePrompt(ReleaseInfo info) {
-    showCupertinoDialog(
-      context: context,
-      builder: (ctx) => CupertinoAlertDialog(
-        title: Text(I18n.t('update_found_title', params: {'version': info.tagName})),
-        content: Padding(
-          padding: const EdgeInsets.only(top: 8),
-          child: Text(
-            '${info.name}\n\n${I18n.t('update_found_desc', params: {
-                  'title': info.name,
-                  'size': info.apkSize > 0 ? '${(info.apkSize / (1024 * 1024)).toStringAsFixed(1)} MB' : '—',
-                })}',
-          ),
-        ),
-        actions: [
-          CupertinoDialogAction(
-            child: Text(I18n.t('btn_later')),
-            onPressed: () => Navigator.pop(ctx),
-          ),
-          if (info.apkUrl.isNotEmpty)
-            CupertinoDialogAction(
-              isDefaultAction: true,
-              child: Text(I18n.t('btn_update_now')),
-              onPressed: () {
-                Navigator.pop(ctx);
-                _startInAppDownload(context, info);
-              },
-            ),
-        ],
-      ),
-    );
-  }
-
-  void _startInAppDownload(BuildContext context, ReleaseInfo info) {
-    double progressValue = 0.0;
-    String statusText = I18n.t('downloading_status');
-    StateSetter? dialogSetState;
-
-    showCupertinoDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) => StatefulBuilder(
-        builder: (context, setDialogState) {
-          dialogSetState = setDialogState;
-          final percent = (progressValue * 100).clamp(0, 100).toStringAsFixed(0);
-
-          return CupertinoAlertDialog(
-            title: Text(I18n.t('downloading_title')),
-            content: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 16),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    height: 6,
-                    width: double.infinity,
-                    decoration: BoxDecoration(
-                      color: AppColors.surfaceElevated,
-                      borderRadius: BorderRadius.circular(3),
-                    ),
-                    child: FractionallySizedBox(
-                      alignment: Alignment.centerLeft,
-                      widthFactor: progressValue.clamp(0.01, 1.0),
-                      child: Container(
-                        decoration: BoxDecoration(
-                          color: CupertinoColors.white,
-                          borderRadius: BorderRadius.circular(3),
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  Text('$statusText ($percent%)', style: const TextStyle(fontSize: 12, color: AppColors.textSecondary)),
-                ],
-              ),
-            ),
-          );
-        },
-      ),
-    );
-
-    UpdateService.downloadApk(
-      info.apkUrl,
-      onProgress: (p, received, total) {
-        if (dialogSetState != null) {
-          dialogSetState!(() {
-            progressValue = p;
-            final recMb = (received / (1024 * 1024)).toStringAsFixed(1);
-            final totMb = (total / (1024 * 1024)).toStringAsFixed(1);
-            statusText = '$recMb MB / $totMb MB';
-          });
-        }
-      },
-    ).then((filePath) async {
-      if (mounted) Navigator.of(context, rootNavigator: true).pop();
-      HapticFeedback.mediumImpact();
-      try {
-        await UpdateService.installApk(filePath);
-      } catch (e) {
-        if (mounted) {
-          showCupertinoDialog(
-            context: context,
-            builder: (ctx) => CupertinoAlertDialog(
-              title: Text(I18n.t('install_hint_title')),
-              content: Text(I18n.t('install_hint_msg', params: {'error': e.toString()})),
-              actions: [
-                CupertinoDialogAction(
-                  child: Text(I18n.t('btn_ok')),
-                  onPressed: () => Navigator.pop(ctx),
-                ),
-              ],
-            ),
-          );
-        }
-      }
-    }).catchError((err) {
-      if (mounted) {
-        Navigator.of(context, rootNavigator: true).pop();
-        showCupertinoDialog(
-          context: context,
-          builder: (ctx) => CupertinoAlertDialog(
-            title: Text(I18n.t('download_failed_title')),
-            content: Text(err.toString().replaceAll('Exception: ', '')),
-            actions: [
-              CupertinoDialogAction(
-                child: Text(I18n.t('btn_ok')),
-                onPressed: () => Navigator.pop(ctx),
-              ),
-            ],
-          ),
-        );
-      }
     });
   }
 
@@ -286,54 +183,35 @@ class _HomeScreenState extends State<HomeScreen> {
                     _KeepAlivePage(child: LecturesScreen(engine: widget.engine)),
                     _KeepAlivePage(child: TargetsScreen(engine: widget.engine)),
                     _KeepAlivePage(child: CalendarScreen(engine: widget.engine)),
-                    _KeepAlivePage(child: SettingsScreen(engine: widget.engine)),
+                    _KeepAlivePage(
+                      child: SettingsScreen(
+                        engine: widget.engine,
+                        availableUpdate: _availableUpdate,
+                      ),
+                    ),
                   ],
                 ),
               ),
 
               // 底部新版本在線更新提示列 (Bottom in-app update banner)
-              if (_availableUpdate != null && _availableUpdate!.hasUpdate)
-                Positioned(
-                  left: 16,
-                  right: 16,
-                  bottom: 66,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                    decoration: BoxDecoration(
-                      color: const Color(0xE61D2027),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: AppColors.accentBlue.withValues(alpha: 0.6), width: 0.8),
-                      boxShadow: const [
-                        BoxShadow(
-                          color: Color(0x33000000),
-                          blurRadius: 10,
-                          offset: Offset(0, 3),
-                        ),
-                      ],
+              ValueListenableBuilder<ReleaseInfo?>(
+                valueListenable: _availableUpdate,
+                builder: (context, info, _) {
+                  if (info == null || !info.hasUpdate) {
+                    return const SizedBox.shrink();
+                  }
+                  return Positioned(
+                    left: 16,
+                    right: 16,
+                    bottom: 66,
+                    child: _UpdateBanner(
+                      info: info,
+                      engine: widget.engine,
+                      availableUpdate: _availableUpdate,
                     ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            I18n.t('update_found_title', params: {'version': _availableUpdate!.tagName}),
-                            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppColors.textPrimary),
-                          ),
-                        ),
-                        CupertinoButton(
-                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-                          color: AppColors.accentBlue,
-                          borderRadius: BorderRadius.circular(8),
-                          minSize: 28,
-                          onPressed: () => _startInAppDownload(context, _availableUpdate!),
-                          child: Text(
-                            I18n.t('btn_update_now'),
-                            style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: CupertinoColors.white),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
+                  );
+                },
+              ),
 
               // 底部懸浮貼底之 iOS 原生液態磨砂毛玻璃導覽列（支援左右滑動與直接手指拖拉滑塊特效）
               Positioned(
@@ -351,6 +229,124 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         );
       },
+    );
+  }
+}
+
+class _UpdateBanner extends StatefulWidget {
+  final ReleaseInfo info;
+  final GrabEngine engine;
+  final ValueNotifier<ReleaseInfo?> availableUpdate;
+
+  const _UpdateBanner({
+    required this.info,
+    required this.engine,
+    required this.availableUpdate,
+  });
+
+  @override
+  State<_UpdateBanner> createState() => _UpdateBannerState();
+}
+
+class _UpdateBannerState extends State<_UpdateBanner> {
+  /// 是否正被手指按住；按住時縮放至 0.965 形成彈簧回饋。
+  bool _pressed = false;
+
+  /// 以原生 CupertinoPageRoute 推入設定頁，保留 iOS 滑入與邊緣手勢返回。
+  void _openSettings() {
+    Navigator.of(context).push(
+      CupertinoPageRoute(
+        builder: (_) => SettingsScreen(
+          engine: widget.engine,
+          availableUpdate: widget.availableUpdate,
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedScale(
+      scale: _pressed ? 0.965 : 1.0,
+      duration: const Duration(milliseconds: 160),
+      curve: Curves.easeOutBack,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTapDown: (_) {
+          setState(() => _pressed = true);
+          HapticFeedback.lightImpact();
+        },
+        onTapUp: (_) => setState(() => _pressed = false),
+        onTapCancel: () => setState(() => _pressed = false),
+        onTap: _openSettings,
+        child: Container(
+          key: const ValueKey('update-banner'),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          decoration: BoxDecoration(
+            color: const Color(0xE61D2027),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: AppColors.accentGreen.withValues(alpha: 0.65), width: 0.9),
+            boxShadow: const [
+              BoxShadow(
+                color: Color(0x33000000),
+                blurRadius: 12,
+                offset: Offset(0, 4),
+              ),
+            ],
+          ),
+          child: Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(5),
+                decoration: BoxDecoration(
+                  color: AppColors.accentGreen.withValues(alpha: 0.16),
+                  shape: BoxShape.circle,
+                ),
+                child: const Icon(
+                  CupertinoIcons.arrow_down_circle_fill,
+                  key: ValueKey('update-banner-icon'),
+                  size: 18,
+                  color: AppColors.accentGreen,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      I18n.t('update_banner_available', params: {'version': widget.info.tagName}),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: AppColors.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      I18n.t('update_banner_tap'),
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w500,
+                        color: AppColors.accentGreen.withValues(alpha: 0.9),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 6),
+              const Icon(
+                CupertinoIcons.chevron_right,
+                size: 16,
+                color: AppColors.accentGreen,
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

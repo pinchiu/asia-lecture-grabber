@@ -50,11 +50,18 @@ jobs:
           cd mobile
           flutter build apk --release
 
+      - name: Generate SHA-256 checksum
+        run: |
+          cd mobile/build/app/outputs/flutter-apk && sha256sum app-release.apk > app-release.apk.sha256
+          cat app-release.apk.sha256
+
       - name: Archive build artifact
         uses: actions/upload-artifact@v4
         with:
           name: app-release
-          path: mobile/build/app/outputs/flutter-apk/app-release.apk
+          path: |
+            mobile/build/app/outputs/flutter-apk/app-release.apk
+            mobile/build/app/outputs/flutter-apk/app-release.apk.sha256
 
       - name: Upload APK to GitHub Release
         env:
@@ -65,4 +72,4 @@ jobs:
             TAG_NAME=$(gh release list --limit 1 --json tagName --jq '.[0].tagName')
           fi
           echo "Target Release Tag: $TAG_NAME"
-          gh release upload "$TAG_NAME" mobile/build/app/outputs/flutter-apk/app-release.apk --clobber
+          gh release upload "$TAG_NAME" mobile/build/app/outputs/flutter-apk/app-release.apk mobile/build/app/outputs/flutter-apk/app-release.apk.sha256 --clobber

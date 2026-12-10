@@ -5,10 +5,31 @@ import '../backend/update_service.dart';
 import '../config/constants.dart';
 import '../config/i18n.dart';
 
+/// App 內更新流程目前所處階段。
+enum _UpdatePhase { idle, downloading, verifying, launching, opened }
+
 class SettingsScreen extends StatefulWidget {
   final GrabEngine engine;
 
-  const SettingsScreen({super.key, required this.engine});
+  /// 由主畫面共用之可用更新通知器；變更時同步更新本頁版本資訊。
+  final ValueNotifier<ReleaseInfo?>? availableUpdate;
+
+  /// 測試用之下載與校驗覆寫；未提供時走 [UpdateService.downloadAndVerifyApk]。
+  final Future<String> Function(
+    ReleaseInfo info,
+    void Function(String phase, double progress, int received, int total) onProgress,
+  )? downloadAndVerifyOverride;
+
+  /// 測試用之安裝覆寫；未提供時走 [UpdateService.installApk]。
+  final Future<InstallApkResult> Function(String filePath)? installApkOverride;
+
+  const SettingsScreen({
+    super.key,
+    required this.engine,
+    this.availableUpdate,
+    this.downloadAndVerifyOverride,
+    this.installApkOverride,
+  });
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
@@ -29,6 +50,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _isCheckingUpdate = false;
   ReleaseInfo? _latestRelease;
 
+  /// App 內更新流程狀態。
+  _UpdatePhase _updatePhase = _UpdatePhase.idle;
+  int _downloadedBytes = 0;
+  int _totalBytes = 0;
+
+  /// 更新操作按鈕是否正被按住（彈簧縮放回饋）。
+  bool _actionPressed = false;
+
+  /// 更新流程是否正在進行中（用以鎖定按鈕避免重複觸發）。
+  bool get _isUpdating =>
+      _updatePhase == _UpdatePhase.downloading ||
+      _updatePhase == _UpdatePhase.verifying ||
+      _updatePhase == _UpdatePhase.launching;
+
   @override
   void initState() {
     super.initState();
@@ -42,10 +77,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _careCtrl = TextEditingController(text: (hist['care'] ?? 0).toString());
     _innovCtrl = TextEditingController(text: (hist['innovation'] ?? 0).toString());
     _excellCtrl = TextEditingController(text: (hist['excellence'] ?? 0).toString());
+
+    _latestRelease = widget.availableUpdate?.value;
+    widget.availableUpdate?.addListener(_onAvailableUpdateChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant SettingsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.availableUpdate != widget.availableUpdate) {
+      oldWidget.availableUpdate?.removeListener(_onAvailableUpdateChanged);
+      widget.availableUpdate?.addListener(_onAvailableUpdateChanged);
+      _latestRelease = widget.availableUpdate?.value;
+    }
   }
 
   @override
   void dispose() {
+    widget.availableUpdate?.removeListener(_onAvailableUpdateChanged);
     _userCtrl.dispose();
     _passCtrl.dispose();
     _idLast4Ctrl.dispose();
@@ -56,13 +105,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
     super.dispose();
   }
 
+  /// 主畫面通知器更新時同步版本資訊。
+  void _onAvailableUpdateChanged() {
+    if (!mounted) return;
+    final info = widget.availableUpdate?.value;
+    setState(() {
+      _latestRelease = info;
+      if (!_isUpdating) {
+        _updatePhase = _UpdatePhase.idle;
+      }
+    });
+  }
+
   Future<void> _handleLogin() async {
     final username = _userCtrl.text.trim();
     final password = _passCtrl.text;
     final idLast4 = _idLast4Ctrl.text.trim();
 
     if (username.isEmpty || password.isEmpty) {
-      _showDialog(I18n.t('error'), I18n.t('label_username') + ' / ' + I18n.t('label_password'));
+      _showDialog(I18n.t('error'), '${I18n.t('label_username')} / ${I18n.t('label_password')}');
       return;
     }
     if (idLast4.isNotEmpty && !RegExp(r'^\d{4}$').hasMatch(idLast4)) {
@@ -140,6 +201,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
               CupertinoSliverNavigationBar(
                 backgroundColor: AppColors.glassBar,
                 border: const Border(bottom: BorderSide(color: AppColors.hairline, width: 0.5)),
+                leading: Navigator.of(context).canPop()
+                    ? CupertinoButton(
+                        padding: EdgeInsets.zero,
+                        minimumSize: const Size(44, 44),
+                        onPressed: () => Navigator.of(context).maybePop(),
+                        child: const Icon(CupertinoIcons.back, size: 22, color: AppColors.textPrimary),
+                      )
+                    : null,
                 largeTitle: Text(I18n.t('settings_header'), style: const TextStyle(color: AppColors.textPrimary)),
               ),
 
@@ -424,11 +493,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ),
 
-              // 軟體版本與線上更新卡片 (App Updates & In-App Installer)
+              // 軟體版本與線上更新卡片（所有更新狀態皆固定於同一張卡片內完成）
               SliverToBoxAdapter(
                 child: Padding(
                   padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
                   child: Container(
+                    key: const ValueKey('update-card'),
                     decoration: BoxDecoration(
                       color: AppColors.surface,
                       borderRadius: BorderRadius.circular(16),
@@ -438,97 +508,92 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text(
-                              I18n.t('section_app_updates'),
-                              style: const TextStyle(color: AppColors.textPrimary, fontSize: 15, fontWeight: FontWeight.bold),
-                            ),
-                            Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                              decoration: BoxDecoration(
-                                color: AppColors.surfaceElevated,
-                                borderRadius: BorderRadius.circular(8),
-                                border: Border.all(color: AppColors.hairline, width: 0.5),
-                              ),
-                              child: Text(
-                                I18n.t('current_version_label', params: {'version': UpdateService.currentVersion}),
-                                style: const TextStyle(fontSize: 11, color: AppColors.textSecondary),
-                              ),
-                            ),
-                          ],
+                        Text(
+                          I18n.t('section_app_updates'),
+                          style: const TextStyle(color: AppColors.textPrimary, fontSize: 15, fontWeight: FontWeight.bold),
                         ),
                         const SizedBox(height: 12),
-                        Text(
-                          I18n.t('app_update_desc'),
-                          style: const TextStyle(fontSize: 12, color: AppColors.textMuted, height: 1.4),
-                        ),
-                        const SizedBox(height: 16),
 
-                        // 若已發現更新，提供高對比立即更新按鈕
+                        // 目前版本（固定顯示）
+                        _buildVersionLine(
+                          I18n.t('current_version_label', params: {'version': UpdateService.currentVersion}),
+                          key: const ValueKey('update-current-version'),
+                          color: AppColors.textSecondary,
+                        ),
+
+                        // 已發現新版本時，依序顯示最新版本、更新內容、狀態區與固定高度操作按鈕
                         if (_latestRelease != null && _latestRelease!.hasUpdate) ...[
+                          const SizedBox(height: 6),
+                          _buildVersionLine(
+                            I18n.t('latest_version_label', params: {'version': _latestRelease!.tagName}),
+                            key: const ValueKey('update-latest-version'),
+                            color: AppColors.accentGreen,
+                          ),
+                          const SizedBox(height: 12),
+                          Text(
+                            I18n.t('release_notes_title'),
+                            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: AppColors.textPrimary),
+                          ),
+                          const SizedBox(height: 6),
                           Container(
-                            padding: const EdgeInsets.all(12),
+                            key: const ValueKey('release-notes-box'),
+                            width: double.infinity,
+                            constraints: const BoxConstraints(maxHeight: 150),
+                            padding: const EdgeInsets.all(10),
                             decoration: BoxDecoration(
-                              color: AppColors.surfaceElevated,
-                              borderRadius: BorderRadius.circular(10),
-                              border: Border.all(color: AppColors.accentBlue.withValues(alpha: 0.6), width: 0.8),
+                              color: AppColors.background.withValues(alpha: 0.6),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: AppColors.hairline, width: 0.5),
                             ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  I18n.t('update_found_title', params: {'version': _latestRelease!.tagName}),
-                                  style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: AppColors.textPrimary),
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  _latestRelease!.name,
-                                  style: const TextStyle(fontSize: 12, color: AppColors.textSecondary),
-                                ),
-                                const SizedBox(height: 10),
-                                SizedBox(
-                                  width: double.infinity,
-                                  child: CupertinoButton(
-                                    padding: const EdgeInsets.symmetric(vertical: 10),
-                                    color: AppColors.accentBlue,
-                                    borderRadius: BorderRadius.circular(8),
-                                    onPressed: () => _startInAppDownload(_latestRelease!),
-                                    child: Text(
-                                      I18n.t('btn_update_now'),
-                                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: CupertinoColors.white),
-                                    ),
-                                  ),
-                                ),
-                              ],
+                            child: SingleChildScrollView(
+                              physics: const BouncingScrollPhysics(),
+                              child: Text(
+                                _latestRelease!.body.trim().isEmpty
+                                    ? I18n.t('release_notes_empty')
+                                    : _latestRelease!.body.trim(),
+                                key: const ValueKey('release-notes-body'),
+                                style: const TextStyle(fontSize: 12, color: AppColors.textSecondary, height: 1.5),
+                              ),
                             ),
                           ),
                           const SizedBox(height: 12),
-                        ],
 
-                        Row(
-                          children: [
-                            Expanded(
-                              child: CupertinoButton(
-                                padding: const EdgeInsets.symmetric(vertical: 10),
-                                color: CupertinoColors.white,
-                                borderRadius: BorderRadius.circular(10),
-                                onPressed: _isCheckingUpdate ? null : _handleCheckUpdate,
-                                child: _isCheckingUpdate
-                                    ? const CupertinoActivityIndicator(color: CupertinoColors.black)
-                                    : Text(
-                                        I18n.t('btn_check_update'),
-                                        style: const TextStyle(
-                                          fontSize: 13,
-                                          fontWeight: FontWeight.bold,
-                                          color: CupertinoColors.black,
-                                        ),
+                          // 固定高度狀態區：下載進度、SHA-256 驗證、開啟安裝程式與完成提示皆在此切換
+                          _buildUpdateStatusArea(),
+                          const SizedBox(height: 12),
+
+                          // 固定 44px 高度操作按鈕：按下時就地變成置中載入指示器
+                          _buildUpdateActionButton(),
+                        ] else ...[
+                          const SizedBox(height: 8),
+                          Text(
+                            I18n.t('app_update_desc'),
+                            style: const TextStyle(fontSize: 12, color: AppColors.textMuted, height: 1.4),
+                          ),
+                          const SizedBox(height: 12),
+
+                          // 尚未發現新版本時，提供手動檢查更新（同樣固定 44px 高度）
+                          SizedBox(
+                            height: 44,
+                            width: double.infinity,
+                            child: CupertinoButton(
+                              padding: EdgeInsets.zero,
+                              color: CupertinoColors.white,
+                              borderRadius: BorderRadius.circular(10),
+                              onPressed: _isCheckingUpdate ? null : _handleCheckUpdate,
+                              child: _isCheckingUpdate
+                                  ? const CupertinoActivityIndicator(color: CupertinoColors.black)
+                                  : Text(
+                                      I18n.t('btn_check_update'),
+                                      style: const TextStyle(
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.bold,
+                                        color: CupertinoColors.black,
                                       ),
-                              ),
+                                    ),
                             ),
-                          ],
-                        ),
+                          ),
+                        ],
                       ],
                     ),
                   ),
@@ -627,9 +692,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
       }
 
       setState(() => _latestRelease = info);
-
       if (info.hasUpdate) {
-        _showUpdatePrompt(info);
+        // 同步通知主畫面顯示更新提示列。
+        widget.availableUpdate?.value = info;
+        HapticFeedback.lightImpact();
       } else {
         _showDialog(
           I18n.t('already_latest_title'),
@@ -643,133 +709,303 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  void _showUpdatePrompt(ReleaseInfo info) {
-    final sizeMb = (info.apkSize / (1024 * 1024)).toStringAsFixed(1);
-    final sizeText = info.apkSize > 0 ? '$sizeMb MB' : '—';
+  /// 下載進度比例；嚴格以 onProgress 回報的實際位元組計算，不使用任何計時器。
+  double get _downloadFraction {
+    if (_totalBytes <= 0) return 0.0;
+    return (_downloadedBytes / _totalBytes).clamp(0.0, 1.0);
+  }
 
-    showCupertinoDialog(
-      context: context,
-      builder: (ctx) => CupertinoAlertDialog(
-        title: Text(I18n.t('update_found_title', params: {'version': info.tagName})),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const SizedBox(height: 8),
-            Text(
-              I18n.t('update_found_desc', params: {
-                'title': info.name,
-                'size': sizeText,
-              }),
-              style: const TextStyle(fontSize: 13, color: AppColors.textPrimary),
-            ),
-          ],
-        ),
-        actions: [
-          CupertinoDialogAction(
-            child: Text(I18n.t('btn_later')),
-            onPressed: () => Navigator.pop(ctx),
-          ),
-          if (info.apkUrl.isNotEmpty)
-            CupertinoDialogAction(
-              isDefaultAction: true,
-              child: Text(I18n.t('btn_update_now')),
-              onPressed: () {
-                Navigator.pop(ctx);
-                _startInAppDownload(info);
-              },
-            ),
-          CupertinoDialogAction(
-            child: Text(I18n.t('btn_browser_download')),
-            onPressed: () {
-              Navigator.pop(ctx);
-              UpdateService.openUrl(info.apkUrl.isNotEmpty ? info.apkUrl : info.htmlUrl);
-            },
-          ),
-        ],
+  /// 下載進度百分比；同樣嚴格由實際位元組推算，四捨五入至整數。
+  int get _downloadPercent => (_downloadFraction * 100).round();
+
+  /// 建立版本資訊列（目前版本與最新版本共用同一種固定樣式）。
+  Widget _buildVersionLine(String text, {required Key key, required Color color}) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: AppColors.background.withValues(alpha: 0.45),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: AppColors.hairline, width: 0.5),
+      ),
+      child: Text(
+        text,
+        key: key,
+        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: color),
       ),
     );
   }
 
-  void _startInAppDownload(ReleaseInfo info) {
-    double progressValue = 0.0;
-    String statusText = I18n.t('downloading_status');
-    StateSetter? dialogSetState;
+  /// 建立固定高度狀態區；所有更新階段皆在同一個區塊內就地切換。
+  Widget _buildUpdateStatusArea() {
+    Widget content;
 
-    showCupertinoDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) => StatefulBuilder(
-        builder: (context, setDialogState) {
-          dialogSetState = setDialogState;
-          final percent = (progressValue * 100).clamp(0, 100).toStringAsFixed(0);
-
-          return CupertinoAlertDialog(
-            title: Text(I18n.t('downloading_title')),
-            content: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 16),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    height: 6,
-                    width: double.infinity,
-                    decoration: BoxDecoration(
-                      color: AppColors.surfaceElevated,
-                      borderRadius: BorderRadius.circular(3),
-                    ),
-                    child: FractionallySizedBox(
-                      alignment: Alignment.centerLeft,
-                      widthFactor: progressValue.clamp(0.01, 1.0),
-                      child: Container(
-                        decoration: BoxDecoration(
-                          color: CupertinoColors.white,
-                          borderRadius: BorderRadius.circular(3),
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  Text('$statusText ($percent%)', style: const TextStyle(fontSize: 12, color: AppColors.textSecondary)),
-                ],
+    if (_updatePhase == _UpdatePhase.downloading) {
+      content = Column(
+        key: const ValueKey('update-status-downloading'),
+        mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(3),
+            child: Container(
+              key: const ValueKey('update-download-progress'),
+              height: 6,
+              width: double.infinity,
+              color: AppColors.background,
+              child: FractionallySizedBox(
+                alignment: Alignment.centerLeft,
+                widthFactor: _downloadFraction,
+                child: Container(color: AppColors.accentGreen),
               ),
             ),
-          );
+          ),
+          const SizedBox(height: 8),
+          Text(
+            I18n.t('downloading_progress', params: {'percent': _downloadPercent}),
+            key: const ValueKey('update-download-status'),
+            style: const TextStyle(fontSize: 11, color: AppColors.textSecondary),
+          ),
+        ],
+      );
+    } else if (_updatePhase == _UpdatePhase.verifying) {
+      content = Row(
+        key: const ValueKey('update-verifying-status'),
+        children: [
+          const CupertinoActivityIndicator(radius: 8),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              I18n.t('verifying_sha256_status'),
+              style: const TextStyle(fontSize: 11, color: AppColors.textSecondary),
+            ),
+          ),
+        ],
+      );
+    } else if (_updatePhase == _UpdatePhase.launching) {
+      content = Row(
+        key: const ValueKey('update-launching-status'),
+        children: [
+          const CupertinoActivityIndicator(radius: 8),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              I18n.t('opening_installer_status'),
+              style: const TextStyle(fontSize: 11, color: AppColors.textSecondary),
+            ),
+          ),
+        ],
+      );
+    } else if (_updatePhase == _UpdatePhase.opened) {
+      content = Row(
+        key: const ValueKey('update-installer-opened'),
+        children: [
+          const Icon(
+            CupertinoIcons.check_mark_circled_solid,
+            key: ValueKey('update-installer-opened-icon'),
+            size: 18,
+            color: AppColors.accentGreen,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              I18n.t('installer_opened_msg'),
+              style: const TextStyle(fontSize: 11, color: AppColors.textSecondary, height: 1.4),
+            ),
+          ),
+        ],
+      );
+    } else {
+      content = Text(
+        I18n.t('update_ready_status'),
+        key: const ValueKey('update-idle-status'),
+        style: const TextStyle(fontSize: 11, color: AppColors.textMuted),
+      );
+    }
+
+    return Container(
+      key: const ValueKey('update-status-area'),
+      width: double.infinity,
+      height: 64,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: AppColors.background.withValues(alpha: 0.45),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: AppColors.hairline, width: 0.5),
+      ),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: content,
+      ),
+    );
+  }
+
+  /// 建立固定 44px 高度的操作按鈕；按下時彈簧縮放並就地顯示載入指示器。
+  ///
+  /// 只有待命階段可再次觸發下載；下載、驗證與開啟安裝程式期間僅在原地
+  /// 顯示載入指示器，完成後按鈕維持 44px 高度且不再重複下載。
+  Widget _buildUpdateActionButton() {
+    final busy = _isUpdating;
+    final canStart = _updatePhase == _UpdatePhase.idle;
+    final Color buttonColor = (busy || canStart) ? AppColors.accentGreen : AppColors.surfaceElevated;
+    final Color labelColor = (busy || canStart) ? CupertinoColors.black : AppColors.textMuted;
+
+    return SizedBox(
+      height: 44,
+      width: double.infinity,
+      child: AnimatedScale(
+        scale: _actionPressed ? 0.965 : 1.0,
+        duration: const Duration(milliseconds: 160),
+        curve: Curves.easeOutBack,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTapDown: !canStart
+              ? null
+              : (_) {
+                  setState(() => _actionPressed = true);
+                  HapticFeedback.lightImpact();
+                },
+          onTapUp: !canStart ? null : (_) => setState(() => _actionPressed = false),
+          onTapCancel: !canStart ? null : () => setState(() => _actionPressed = false),
+          onTap: !canStart ? null : _handleDownloadAndInstall,
+          child: Container(
+            key: const ValueKey('btn-download-install'),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: buttonColor,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: busy
+                ? const CupertinoActivityIndicator(
+                    key: ValueKey('update-action-spinner'),
+                    color: CupertinoColors.black,
+                  )
+                : Text(
+                    I18n.t('btn_download_install'),
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.bold,
+                      color: labelColor,
+                    ),
+                  ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 下載、SHA-256 驗證並呼叫系統安裝程式的完整流程。
+  Future<void> _handleDownloadAndInstall() async {
+    final info = _latestRelease;
+    if (info == null || !info.hasUpdate || _updatePhase != _UpdatePhase.idle) return;
+
+    setState(() {
+      _updatePhase = _UpdatePhase.downloading;
+      _downloadedBytes = 0;
+      _totalBytes = info.apkSize > 0 ? info.apkSize : 0;
+    });
+
+    try {
+      final downloader = widget.downloadAndVerifyOverride ??
+          (ReleaseInfo target, void Function(String, double, int, int) onProgress) {
+            return UpdateService.downloadAndVerifyApk(target, onProgress: onProgress);
+          };
+      final filePath = await downloader(info, _onUpdateProgress);
+      if (!mounted) return;
+
+      setState(() => _updatePhase = _UpdatePhase.launching);
+      await _launchInstaller(filePath);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _updatePhase = _UpdatePhase.idle;
+        _downloadedBytes = 0;
+      });
+      _showDialog(I18n.t('download_failed_title'), e.toString().replaceAll('Exception: ', ''));
+    }
+  }
+
+  /// 接收串流下載與校驗進度並即時更新介面（僅使用實際位元組）。
+  void _onUpdateProgress(String phase, double progress, int received, int total) {
+    if (!mounted) return;
+    setState(() {
+      _updatePhase = phase == 'verifying' ? _UpdatePhase.verifying : _UpdatePhase.downloading;
+      _downloadedBytes = received;
+      if (total > 0) {
+        _totalBytes = total;
+      }
+    });
+  }
+
+  /// 呼叫原生安裝程式；缺少安裝權限時引導使用者開啟並自動重試。
+  Future<void> _launchInstaller(String filePath) async {
+    final installer = widget.installApkOverride ?? NativeBridge.installApk;
+    var result = await installer(filePath);
+    if (!mounted) return;
+
+    while (result == InstallApkResult.permissionRequired) {
+      final retry = await _showInstallPermissionDialog();
+      if (!mounted) return;
+      if (!retry) {
+        setState(() {
+          _updatePhase = _UpdatePhase.idle;
+          _downloadedBytes = 0;
+        });
+        return;
+      }
+      setState(() => _updatePhase = _UpdatePhase.launching);
+      result = await installer(filePath);
+      if (!mounted) return;
+    }
+
+    if (result == InstallApkResult.launched) {
+      HapticFeedback.mediumImpact();
+      setState(() => _updatePhase = _UpdatePhase.opened);
+      return;
+    }
+
+    setState(() {
+      _updatePhase = _UpdatePhase.idle;
+      _downloadedBytes = 0;
+    });
+    _showDialog(
+      I18n.t('install_hint_title'),
+      I18n.t(
+        'install_hint_msg',
+        params: {
+          'error': I18n.isEn ? 'System did not return an install result' : '系統未回傳安裝結果',
         },
       ),
     );
+  }
 
-    UpdateService.downloadApk(
-      info.apkUrl,
-      onProgress: (p, received, total) {
-        if (dialogSetState != null) {
-          dialogSetState!(() {
-            progressValue = p;
-            final recMb = (received / (1024 * 1024)).toStringAsFixed(1);
-            final totMb = (total / (1024 * 1024)).toStringAsFixed(1);
-            statusText = '$recMb MB / $totMb MB';
-          });
-        }
-      },
-    ).then((filePath) async {
-      if (mounted) Navigator.of(context, rootNavigator: true).pop();
-      HapticFeedback.mediumImpact();
-      try {
-        await UpdateService.installApk(filePath);
-      } catch (e) {
-        if (mounted) {
-          _showDialog(
-            I18n.t('install_hint_title'),
-            I18n.t('install_hint_msg', params: {'error': e.toString()}),
-          );
-        }
-      }
-    }).catchError((err) {
-      if (mounted) {
-        Navigator.of(context, rootNavigator: true).pop();
-        _showDialog(I18n.t('download_failed_title'), err.toString().replaceAll('Exception: ', ''));
-      }
-    });
+  /// 顯示安裝權限引導對話框；回傳使用者是否選擇重試。
+  Future<bool> _showInstallPermissionDialog() async {
+    final retry = await showCupertinoDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => CupertinoAlertDialog(
+        title: Text(I18n.t('install_permission_title')),
+        content: Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: Text(I18n.t('install_permission_msg')),
+        ),
+        actions: [
+          CupertinoDialogAction(
+            child: Text(I18n.t('btn_cancel')),
+            onPressed: () => Navigator.pop(ctx, false),
+          ),
+          CupertinoDialogAction(
+            key: const ValueKey('btn-retry-install'),
+            isDefaultAction: true,
+            child: Text(I18n.t('btn_retry_install')),
+            onPressed: () => Navigator.pop(ctx, true),
+          ),
+        ],
+      ),
+    );
+    return retry ?? false;
   }
 
   Widget _buildLitInput(String label, TextEditingController ctrl) {
