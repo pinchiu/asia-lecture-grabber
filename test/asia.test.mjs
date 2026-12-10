@@ -4,16 +4,19 @@ import http from 'node:http';
 import https from 'node:https';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
-import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   ApiError,
+  BASE_URL,
   isTransientStatus,
   toApiError,
   STATUS_LABEL,
   setBaseUrl,
   resetBaseUrl,
+  getBaseUrl,
+  closeAgent,
   repairTlsChain,
   request,
   login,
@@ -24,46 +27,89 @@ import {
   cancelLecture,
   listRegistered
 } from '../src/asia.mjs';
-import {
-  isTlsChainError,
-  toPem,
-  extractAiaUrls,
-  safeVerify,
-  getPeerLeafCertificate,
-  downloadBinary
-} from '../src/tls.mjs';
 
-// 用於本地端 HTTPS 憑證測試之自簽 PFX 二進位資料（密碼：testpass）
-const TEST_PFX_BASE64 =
-  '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' +
-  'FlJy4CAgfQ';
+// 測試專用自簽憑證（EC P-256，CN=localhost，SAN 涵蓋 localhost 與 127.0.0.1，AIA 指向不會實際連線的 127.0.0.1:9）。
+// 效期固定為 2020-01-01 至 2120-01-01，刻意避開「產生當下才生效」與「即將到期」的時鐘敏感問題；
+// 僅供本機 HTTPS 測試伺服器使用，非任何正式環境金鑰。
+// 必須使用「未到期」的憑證，TLS 驗證才會落在可修復的 DEPTH_ZERO_SELF_SIGNED_CERT；
+// 若使用過期憑證，錯誤會變成不可修復的 CERT_HAS_EXPIRED，掩蓋真正的補鏈行為。
+const TEST_TLS_KEY_PEM = `-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg9FDL3rtx3cHnUvPl
+XzKMSo+eRIocpBTPo4nTC6poPdmhRANCAAQLEkY2l92ohrZTCwqw2gNVSSGzTnZW
+vlPXV1+udpzpYmfG5wFeGS7ooUT5tC82JCSobmXDuz4M9Bj+2MPT7FzE
+-----END PRIVATE KEY-----
+`;
+
+const TEST_TLS_CERT_PEM = `-----BEGIN CERTIFICATE-----
+MIIB2TCCAX6gAwIBAgIUWHMWUW0o4apLXMmMHZrNEjqWJTEwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAwMTAx
+MDAwMDAwWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAAQLEkY2l92ohrZTCwqw2gNVSSGzTnZWvlPXV1+udpzpYmfG5wFeGS7o
+oUT5tC82JCSobmXDuz4M9Bj+2MPT7FzEo4GrMIGoMB0GA1UdDgQWBBTz1iu2L+BR
+DIxPuDu+tDXbx2ZeDjAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwNQYIKwYB
+BQUHAQEEKTAnMCUGCCsGAQUFBzAChhlodHRwOi8vMTI3LjAuMC4xOjkvY2EuY3J0
+MA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgKkMBMGA1UdJQQMMAoGCCsG
+AQUFBwMBMAoGCCqGSM49BAMCA0kAMEYCIQDCN5sW277qOC4Pct4+Xg9y7xJTAXj9
+CLePmIWtEXb5MgIhAI7H9T6tQna1PuuljV+ixnnY9u09diTqFnEwsBc5twzl
+-----END CERTIFICATE-----
+`;
+
+// 測試用「已過期」自簽憑證（2020-01-01 至 2021-01-01，仍帶 localhost 與 127.0.0.1 的 SAN）。
+// 用於證明 CERT_HAS_EXPIRED 這類時間錯誤不會觸發 AIA 補鏈，但仍必須被歸類為 TLS 錯誤。
+const TEST_EXPIRED_KEY_PEM = `-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgXOMHOrl/48lVApkd
+EMsyob9B4ovAN+q1IWdKkfVliNChRANCAAQOc3VTMXHkTiRdA7wpZ1XMtG+NtZSg
+mUe0bZuRkwNGwaXMuhEsaWeiBVtOMKjc1jROI0EFb2FuAGQbofCzGCIE
+-----END PRIVATE KEY-----
+`;
+
+const TEST_EXPIRED_CERT_PEM = `-----BEGIN CERTIFICATE-----
+MIIBnjCCAUOgAwIBAgIUbDDXKZDzgGtLEwIuAJXhijYEz2gwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTIwMDEwMTAwMDAwMFoXDTIxMDEwMTAw
+MDAwMFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAEDnN1UzFx5E4kXQO8KWdVzLRvjbWUoJlHtG2bkZMDRsGlzLoRLGlnogVb
+TjCo3NY0TiNBBW9hbgBkG6HwsxgiBKNzMHEwHQYDVR0OBBYEFDbPTUSQ8lhxUtWr
+akYzd4RlCgEVMBoGA1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAAATAPBgNVHRMBAf8E
+BTADAQH/MA4GA1UdDwEB/wQEAwIChDATBgNVHSUEDDAKBggrBgEFBQcDATAKBggq
+hkjOPQQDAgNJADBGAiEA20lzm/jPtjPdi/Y0ZKC8F6Tx0lGExoPeHt2li4Z3pRgC
+IQDXx8Frpx8hsv4gDN/7AJOBed+QAvtw00XbyDVfXB9gUg==
+-----END CERTIFICATE-----
+`;
+
+/** 測試用自簽憑證的 DER 位元組（含 AIA 擴充）。 */
+const TEST_TLS_CERT_DER = new crypto.X509Certificate(TEST_TLS_CERT_PEM).raw;
+
+/** 以 X509 剖析後的效期時間（毫秒），供測試守門使用。 */
+function certWindow(pem) {
+  const cert = new crypto.X509Certificate(pem);
+  return { notBefore: Date.parse(cert.validFrom), notAfter: Date.parse(cert.validTo) };
+}
+
+// 第二組測試憑證：專門驗證「未受信任的鏈路錯誤會觸發修復」。
+// 必須與上一組不同，否則前一個修補測試寫入的全域信任會讓這裡的握手直接成功，
+// 導致 repairCalls 永遠為 0，失去回歸測試意義。
+const TEST_TLS_ALT_KEY_PEM = `-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIHMZqM5c4b2mv0q/ZC/iQjUUiiaBMknggWHnB07BVdY7oAoGCCqGSM49
+AwEHoUQDQgAERVLD2yA1rioGwnErd+kAVe8IE8AiDno0DFMc9HtS+Tf4Uzg+/k6Y
+LXdAJ9jS0fxCOw6/FDGkD58kNrJwknLu2A==
+-----END EC PRIVATE KEY-----
+`;
+
+const TEST_TLS_ALT_CERT_PEM = `-----BEGIN CERTIFICATE-----
+MIIB3DCCAYKgAwIBAgIUDQ0+jNqEYxZS6mOEbl7SSTz9bhwwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAwMTAx
+MDAwMDAwWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAARFUsPbIDWuKgbCcSt36QBV7wgTwCIOejQMUxz0e1L5N/hTOD7+Tpgt
+d0An2NLR/EI7Dr8UMaQPnyQ2snCScu7Yo4GvMIGsMB0GA1UdDgQWBBTpowiMHOpu
+uxwDZNbzGqcSPMmSjTAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIChDAT
+BgNVHSUEDDAKBggrBgEFBQcDATAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEw
+OQYIKwYBBQUHAQEELTArMCkGCCsGAQUFBzAChh1odHRwOi8vMTI3LjAuMC4xOjkv
+YWx0LWNhLmNydDAKBggqhkjOPQQDAgNIADBFAiEA0Buw7ILTcIIS/obKEZTLJTix
+9So1bXkQxIRplU/ViRQCIBI0gJVbZhGF7MdEJkgMskQxWnkSLcTuYrFuCpF4pMdN
+-----END CERTIFICATE-----
+`;
+
+const TEST_TLS_ALT_CERT_DER = new crypto.X509Certificate(TEST_TLS_ALT_CERT_PEM).raw;
 
 function createMockServer(handler) {
   return new Promise((resolve) => {
@@ -81,8 +127,28 @@ function createMockServer(handler) {
   });
 }
 
+function createHttpsServer(handler, { key = TEST_TLS_KEY_PEM, cert = TEST_TLS_CERT_PEM } = {}) {
+  return new Promise((resolve) => {
+    const server = https.createServer({ key, cert }, handler);
+    server.listen(0, () => {
+      const port = server.address().port;
+      resolve({
+        server,
+        port,
+        url: `https://localhost:${port}/cfd2020/`,
+        close: () =>
+          new Promise((res) => {
+            closeAgent();
+            server.close(res);
+          })
+      });
+    });
+  });
+}
+
 describe('asia.mjs 校方通訊錯誤與狀態測試', () => {
   after(() => {
+    closeAgent();
     resetBaseUrl();
   });
 
@@ -160,6 +226,35 @@ describe('asia.mjs 校方通訊錯誤與狀態測試', () => {
     assert.ok(toApiError(new Error('特殊異常')).message.includes('特殊異常'));
   });
 
+  test('toApiError 透過 isTlsError 統一分類所有 TLS 憑證與協定錯誤', () => {
+    const tlsCodes = [
+      'CERT_HAS_EXPIRED',
+      'CERT_NOT_YET_VALID',
+      'ERR_TLS_CERT_ALTNAME_INVALID',
+      'DEPTH_ZERO_SELF_SIGNED_CERT',
+      'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+      'ERR_SSL_WRONG_VERSION_NUMBER'
+    ];
+    for (const code of tlsCodes) {
+      const err = new Error(`handshake failed (${code})`);
+      err.code = code;
+      const api = toApiError(err);
+      assert.equal(api.status, 0, code);
+      assert.equal(api.transient, true, code);
+      assert.ok(api.message.startsWith('TLS 憑證驗證失敗'), code);
+      assert.ok(api.message.includes(code), code);
+    }
+
+    // 訊息帶有 TLS 字樣但無代碼者，同樣歸類為 TLS 錯誤
+    assert.ok(toApiError(new Error('SSL routines: ssl3_get_record: wrong version number')).message.includes('TLS 憑證驗證失敗'));
+    assert.ok(toApiError(new Error('unable to verify the first certificate')).message.includes('TLS 憑證驗證失敗'));
+
+    // 網路層錯誤不得被誤判為 TLS 錯誤
+    const refused = new Error('connect ECONNREFUSED 127.0.0.1:443');
+    refused.code = 'ECONNREFUSED';
+    assert.ok(toApiError(refused).message.startsWith('網路連線失敗'));
+  });
+
   test('STATUS_LABEL 狀態代碼對照表', () => {
     assert.equal(STATUS_LABEL.Y, '可報名');
     assert.equal(STATUS_LABEL.F, '已額滿');
@@ -169,109 +264,47 @@ describe('asia.mjs 校方通訊錯誤與狀態測試', () => {
     assert.equal(STATUS_LABEL.D, '其他方式');
   });
 
-  test('isTlsChainError 憑證鏈錯誤代碼與訊息辨識', () => {
-    // 代碼匹配
-    assert.equal(isTlsChainError({ code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' }), true);
-    assert.equal(isTlsChainError({ code: 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY' }), true);
-    assert.equal(isTlsChainError({ code: 'SELF_SIGNED_CERT_IN_CHAIN' }), true);
-    assert.equal(isTlsChainError({ code: 'DEPTH_ZERO_SELF_SIGNED_CERT' }), true);
-    assert.equal(isTlsChainError({ code: 'CERT_UNTRUSTED' }), true);
+  test('getBaseUrl 回報目前位址並將結尾斜線正規化', () => {
+    resetBaseUrl();
+    assert.equal(getBaseUrl(), BASE_URL);
 
-    // 訊息匹配
-    assert.equal(isTlsChainError({ message: 'unable to verify the first certificate' }), true);
-    assert.equal(isTlsChainError({ message: 'unable to get issuer certificate' }), true);
-    assert.equal(isTlsChainError({ message: 'unable to get local issuer certificate' }), true);
-    assert.equal(isTlsChainError({ message: 'broken certificate chain' }), true);
-    assert.equal(isTlsChainError({ message: 'self signed certificate in certificate chain' }), true);
+    setBaseUrl('http://127.0.0.1:5199/cfd2020');
+    assert.equal(getBaseUrl(), 'http://127.0.0.1:5199/cfd2020/');
 
-    // 非 TLS 鏈路錯誤應回傳 false
-    assert.equal(isTlsChainError({ code: 'ECONNREFUSED' }), false);
-    assert.equal(isTlsChainError({ code: 'ETIMEDOUT' }), false);
-    assert.equal(isTlsChainError(new Error('general error')), false);
-    assert.equal(isTlsChainError(null), false);
+    setBaseUrl('https://example.test/cfd2020/');
+    assert.equal(getBaseUrl(), 'https://example.test/cfd2020/');
+
+    // 空白字串不得覆寫目前位址
+    setBaseUrl('   ');
+    assert.equal(getBaseUrl(), 'https://example.test/cfd2020/');
+
+    resetBaseUrl();
+    assert.equal(getBaseUrl(), BASE_URL);
   });
 
-  test('toPem 憑證編碼轉換與空值容錯', () => {
-    // 空值安全回傳空字串
-    assert.equal(toPem(null), '');
-    assert.equal(toPem(undefined), '');
-    assert.equal(toPem(''), '');
-    assert.equal(toPem(Buffer.alloc(0)), '');
-
-    // 原生 PEM 直接回傳
-    const pem = '-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----\n';
-    assert.equal(toPem(pem), pem);
-
-    // 二進位 DER 轉 PEM
-    const der = Buffer.from('hello-cert-binary-data');
-    const converted = toPem(der);
-    assert.ok(converted.startsWith('-----BEGIN CERTIFICATE-----\n'));
-    assert.ok(converted.endsWith('-----END CERTIFICATE-----\n'));
-  });
-
-  test('extractAiaUrls 網址提取與規範化', () => {
-    // 空值防護
-    assert.deepEqual(extractAiaUrls(null), []);
-    assert.deepEqual(extractAiaUrls(undefined), []);
-    assert.deepEqual(extractAiaUrls(Buffer.alloc(0)), []);
-
-    // 提取含 .crt 與 .cer 之 URL，且正確去除 hash 與重複項目
-    const raw = Buffer.from(
-      'some binary prefix http://cacerts.geotrust.com/ca.crt# ' +
-        'http://pki.asia.edu.tw/subca.cer?ver=1 ' +
-        'http://cacerts.geotrust.com/ca.crt ' +
-        'unrelated text https://example.com/notcert'
-    );
-    const urls = extractAiaUrls(raw);
-    assert.equal(urls.length, 2);
-    assert.ok(urls.includes('http://cacerts.geotrust.com/ca.crt'));
-    assert.ok(urls.includes('http://pki.asia.edu.tw/subca.cer?ver=1'));
-  });
-
-  test('downloadBinary 下載二進位中繼憑證與 HTTP 重導向處理', async () => {
-    let redirectCount = 0;
+  test('closeAgent 可重複呼叫，且不影響後續 HTTP 請求', async () => {
     const mockServer = await createMockServer((req, res) => {
-      if (req.url === '/cfd2020/redirect') {
-        redirectCount++;
-        res.writeHead(302, { Location: '/cfd2020/target.crt' });
-        res.end();
-      } else if (req.url === '/cfd2020/target.crt') {
-        res.writeHead(200, { 'Content-Type': 'application/pkix-cert' });
-        res.end(Buffer.from('binary-certificate-content'));
-      } else if (req.url === '/cfd2020/loop') {
-        res.writeHead(302, { Location: '/cfd2020/loop' });
-        res.end();
-      } else if (req.url === '/cfd2020/404') {
-        res.writeHead(404);
-        res.end();
-      } else if (req.url === '/cfd2020/stalling') {
-        // 不發送回應以測試逾時
-      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true }));
     });
 
     try {
-      // 1) 正常下載（經 302 重導向）
-      const data = await downloadBinary(`${mockServer.url}redirect`);
-      assert.equal(data.toString(), 'binary-certificate-content');
-      assert.equal(redirectCount, 1);
-
-      // 2) 404 錯誤
-      await assert.rejects(
-        () => downloadBinary(`${mockServer.url}404`),
-        (err) => err.message.includes('HTTP 404')
-      );
-
-      // 3) 重導向次數過多
-      await assert.rejects(
-        () => downloadBinary(`${mockServer.url}loop`, 2),
-        (err) => err.message.includes('重導向次數過多')
-      );
+      setBaseUrl(mockServer.url);
+      closeAgent();
+      closeAgent();
+      const res = await request('GET', 'api/ping');
+      assert.equal(res.success, true);
+      assert.equal(getBaseUrl(), mockServer.url);
     } finally {
       await mockServer.close();
+      closeAgent();
+      resetBaseUrl();
     }
   });
 
   test('repairTlsChain 憑證修補邏輯分支覆蓋', async () => {
+    const rootCert = new crypto.X509Certificate(tls.rootCertificates[0]);
+
     // 1) 非 TLS 協議直接回傳 false
     setBaseUrl('http://127.0.0.1:8080/cfd2020/');
     const noTlsResult = await repairTlsChain();
@@ -295,15 +328,14 @@ describe('asia.mjs 校方通訊錯誤與狀態測試', () => {
     assert.equal(emptyLeaf, false);
 
     // 4) 葉憑證無 AIA 網址
-    const rootCert = new crypto.X509Certificate(tls.rootCertificates[0]);
     const noAiaLeaf = await repairTlsChain({
-      getLeaf: async () => Buffer.from(rootCert.toString(), 'latin1')
+      getLeaf: async () => rootCert.raw
     });
     assert.equal(noAiaLeaf, false);
 
     // 5) 下載中繼憑證失敗（拋出例外）
     const downloadFail = await repairTlsChain({
-      getLeaf: async () => Buffer.from(`${rootCert.toString()}\nhttp://dummy.com/ca.crt`),
+      getLeaf: async () => TEST_TLS_CERT_DER,
       download: async () => {
         throw new Error('download failed');
       }
@@ -312,7 +344,7 @@ describe('asia.mjs 校方通訊錯誤與狀態測試', () => {
 
     // 6) 下載之中繼憑證非合法 X509 格式
     const badCert = await repairTlsChain({
-      getLeaf: async () => Buffer.from(`${rootCert.toString()}\nhttp://dummy.com/ca.crt`),
+      getLeaf: async () => TEST_TLS_CERT_DER,
       download: async () => Buffer.from('not-a-certificate')
     });
     assert.equal(badCert, false);
@@ -320,7 +352,7 @@ describe('asia.mjs 校方通訊錯誤與狀態測試', () => {
     // 7) 中繼憑證之 subject 與葉憑證之 issuer 不吻合
     const rootCert2 = new crypto.X509Certificate(tls.rootCertificates[1]);
     const mismatchSubject = await repairTlsChain({
-      getLeaf: async () => Buffer.from(`${rootCert.toString()}\nhttp://dummy.com/ca.crt`),
+      getLeaf: async () => TEST_TLS_CERT_DER,
       download: async () => Buffer.from(rootCert2.toString()),
       rootCerts: [rootCert, rootCert2]
     });
@@ -328,62 +360,55 @@ describe('asia.mjs 校方通訊錯誤與狀態測試', () => {
 
     // 8) 中繼憑證非由本機受信任之根憑證簽署
     const untrustedRoot = await repairTlsChain({
-      getLeaf: async () => Buffer.from(`${rootCert.toString()}\nhttp://dummy.com/ca.crt`),
-      download: async () => Buffer.from(rootCert.toString()),
-      rootCerts: [rootCert2] // 排除 rootCert
+      getLeaf: async () => TEST_TLS_CERT_DER,
+      download: async () => Buffer.from(TEST_TLS_CERT_PEM),
+      rootCerts: [rootCert]
     });
     assert.equal(untrustedRoot, false);
 
-    // 9) 完整驗證通過並成功快取中繼憑證
+    // 9) 完整驗證通過並將中繼憑證寫入快取
     const tempDir = await mkdtemp(path.join(tmpdir(), 'asia-test-ca-'));
     const tempCaPath = path.join(tempDir, 'sub-dir', 'extra-ca.pem');
     try {
       const success = await repairTlsChain({
-        getLeaf: async () => Buffer.from(`${rootCert.toString()}\nhttp://dummy.com/ca.crt`),
-        download: async () => Buffer.from(rootCert.toString()),
-        rootCerts: [rootCert],
+        getLeaf: async () => TEST_TLS_CERT_DER,
+        download: async () => Buffer.from(TEST_TLS_CERT_PEM),
+        rootCerts: [TEST_TLS_CERT_PEM],
         caFilePath: tempCaPath
       });
       assert.equal(success, true);
       const savedPem = await readFile(tempCaPath, 'utf8');
-      assert.ok(savedPem.includes('BEGIN CERTIFICATE'));
+      assert.equal(savedPem, TEST_TLS_CERT_PEM);
+
+      // 第二次修補應可重複執行，結果一致
+      const second = await repairTlsChain({
+        getLeaf: async () => TEST_TLS_CERT_DER,
+        download: async () => Buffer.from(TEST_TLS_CERT_PEM),
+        rootCerts: [TEST_TLS_CERT_PEM],
+        caFilePath: tempCaPath
+      });
+      assert.equal(second, true);
     } finally {
       await rm(tempDir, { recursive: true, force: true });
     }
   });
 
-  test('safeVerify 驗證失敗安全防護', () => {
-    const rootCert = new crypto.X509Certificate(tls.rootCertificates[0]);
-    assert.equal(safeVerify(rootCert, {}), false);
-    assert.equal(safeVerify(rootCert, null), false);
-  });
-
-  test('getPeerLeafCertificate 本機 HTTPS 伺服器葉憑證擷取測試', async () => {
-    const pfxBuffer = Buffer.from(TEST_PFX_BASE64, 'base64');
-    const httpsServer = https.createServer({ pfx: pfxBuffer, passphrase: 'testpass' }, (req, res) => {
-      res.end('ok');
-    });
-
-    await new Promise((resolve) => httpsServer.listen(0, '127.0.0.1', resolve));
-    const port = httpsServer.address().port;
-
+  test('repairTlsChain 快取寫入失敗時仍視為修補成功', async () => {
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'asia-test-ca-blocked-'));
+    const blocker = path.join(tempDir, 'blocker');
     try {
-      setBaseUrl(`https://localhost:${port}/cfd2020/`);
-      const rawDer = await getPeerLeafCertificate(`https://localhost:${port}/cfd2020/`);
-      assert.ok(rawDer && Buffer.isBuffer(rawDer));
-      const parsed = new crypto.X509Certificate(toPem(rawDer));
-      assert.equal(parsed.subject, 'CN=localhost');
+      // 讓快取檔的父路徑是一個普通檔案，mkdir 必定失敗
+      await writeFile(blocker, 'not a directory', 'utf8');
+      const success = await repairTlsChain({
+        getLeaf: async () => TEST_TLS_CERT_DER,
+        download: async () => Buffer.from(TEST_TLS_CERT_PEM),
+        rootCerts: [TEST_TLS_CERT_PEM],
+        caFilePath: path.join(blocker, 'extra-ca.pem')
+      });
+      assert.equal(success, true);
     } finally {
-      await new Promise((res) => httpsServer.close(res));
-      resetBaseUrl();
+      await rm(tempDir, { recursive: true, force: true });
     }
-  });
-
-  test('getPeerLeafCertificate 連線異常防護', async () => {
-    await assert.rejects(
-      () => getPeerLeafCertificate('https://127.0.0.1:59999/cfd2020/'),
-      (err) => Boolean(err)
-    );
   });
 
   test('request 請求方法、標頭、UTF-8 BOM 與錯誤狀態碼解析', async () => {
@@ -504,23 +529,81 @@ describe('asia.mjs 校方通訊錯誤與狀態測試', () => {
     }
   });
 
-  test('request 遭遇 TLS 憑證鏈錯誤時自動觸發修復並無感重試', async () => {
-    const pfxBuffer = Buffer.from(TEST_PFX_BASE64, 'base64');
-    let requestCount = 0;
-    const httpsServer = https.createServer({ pfx: pfxBuffer, passphrase: 'testpass' }, (req, res) => {
-      requestCount++;
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, count: requestCount }));
-    });
+  test('TLS 測試憑證效期必須符合預期，避免時鐘偏移重演過期誤判', () => {
+    const now = Date.now();
+    const oneYear = 365 * 24 * 60 * 60 * 1000;
 
-    await new Promise((resolve) => httpsServer.listen(0, '127.0.0.1', resolve));
-    const port = httpsServer.address().port;
+    for (const [label, pem] of [
+      ['自簽伺服器憑證', TEST_TLS_CERT_PEM],
+      ['第二組自簽伺服器憑證', TEST_TLS_ALT_CERT_PEM]
+    ]) {
+      const { notBefore, notAfter } = certWindow(pem);
+      assert.ok(notBefore < now, `${label} 尚未生效`);
+      assert.ok(notAfter - now > oneYear, `${label} 距到期不足一年`);
+    }
 
+    // 過期測試憑證必須維持過期，否則「不得觸發修復」的測試會失去意義
+    const expired = certWindow(TEST_EXPIRED_CERT_PEM);
+    assert.ok(expired.notBefore < expired.notAfter);
+    assert.ok(expired.notAfter < now, '過期測試憑證必須維持過期狀態');
+  });
+
+  test('request 遇到憑證過期時不得觸發 AIA 修復', async () => {
+    const httpsServer = await createHttpsServer(
+      (req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true }));
+      },
+      { key: TEST_EXPIRED_KEY_PEM, cert: TEST_EXPIRED_CERT_PEM }
+    );
     let repairCalls = 0;
-    try {
-      setBaseUrl(`https://localhost:${port}/cfd2020/`);
 
-      // 第一次修復失敗時，應拋出 TLS 錯誤
+    try {
+      setBaseUrl(httpsServer.url);
+
+      // 時間類錯誤無法靠補鏈修復：必須直接以 TLS 錯誤結束，不得浪費一次 AIA 下載。
+      await assert.rejects(
+        () =>
+          request('GET', 'api/test/expired', {
+            repair: async () => {
+              repairCalls++;
+              return true;
+            }
+          }),
+        (err) => {
+          assert.equal(err.status, 0);
+          assert.equal(err.transient, true);
+          assert.ok(err.message.includes('TLS 憑證驗證失敗'));
+          assert.ok(err.message.includes('CERT_HAS_EXPIRED'));
+          return true;
+        }
+      );
+      assert.equal(repairCalls, 0);
+    } finally {
+      closeAgent();
+      await httpsServer.close();
+      resetBaseUrl();
+    }
+  });
+
+  test('request 遭遇 TLS 憑證鏈錯誤時自動觸發修復並無感重試', async () => {
+    let requestCount = 0;
+    const httpsServer = await createHttpsServer(
+      (req, res) => {
+        requestCount++;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, count: requestCount }));
+      },
+      { key: TEST_TLS_ALT_KEY_PEM, cert: TEST_TLS_ALT_CERT_PEM }
+    );
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'asia-test-repair-'));
+    let repairCalls = 0;
+
+    try {
+      setBaseUrl(httpsServer.url);
+
+      // 1) 未到期的自簽憑證會產生可修復的 DEPTH_ZERO_SELF_SIGNED_CERT；
+      //    修復失敗時應拋出 TLS 錯誤，且只嘗試修復一次。
       const failRepair = async () => {
         repairCalls++;
         return false;
@@ -528,22 +611,51 @@ describe('asia.mjs 校方通訊錯誤與狀態測試', () => {
 
       await assert.rejects(
         () => request('GET', 'api/test/tls-fail', { repair: failRepair }),
-        (err) => err.message.includes('TLS 憑證驗證失敗')
+        (err) => {
+          assert.equal(err.status, 0);
+          assert.equal(err.transient, true);
+          assert.ok(err.message.includes('TLS 憑證驗證失敗'));
+          return true;
+        }
       );
       assert.equal(repairCalls, 1);
+      assert.equal(requestCount, 0);
 
-      // 當修復成功時，應自動重試並成功取得結果；同時多個請求應共享同一個 repairPromise
+      // 1b) 修補失敗後 repairPromise 必須歸零，下一次鏈路錯誤要能重新嘗試修補
+      await assert.rejects(
+        () => request('GET', 'api/test/tls-fail-again', { repair: failRepair }),
+        (err) => err.message.includes('TLS 憑證驗證失敗')
+      );
+      assert.equal(repairCalls, 2);
+      assert.equal(requestCount, 0);
+
+      // 1c) 修補回報成功但信任仍未生效時，最多只能重試一次，不得無限迴圈
+      let falseSuccessRepairs = 0;
+      await assert.rejects(
+        () =>
+          request('GET', 'api/test/tls-false-success', {
+            repair: async () => {
+              falseSuccessRepairs++;
+              return true;
+            }
+          }),
+        (err) => err.message.includes('TLS 憑證驗證失敗')
+      );
+      assert.equal(falseSuccessRepairs, 1);
+      assert.equal(requestCount, 0);
+
+      // 2) 修復成功時應自動重試並成功取得結果；並行請求共享同一個 repairPromise。
       let sharedRepairCount = 0;
       const sharedRepair = async () => {
         sharedRepairCount++;
-        const raw = await getPeerLeafCertificate(`https://localhost:${port}/cfd2020/`);
-        const cert = new crypto.X509Certificate(toPem(raw));
-        await repairTlsChain({
-          getLeaf: async () => Buffer.from(`${cert.toString()}\nhttp://dummy.com/ca.crt`),
-          download: async () => Buffer.from(cert.toString()),
-          rootCerts: [cert]
+        const repaired = await repairTlsChain({
+          getLeaf: async () => TEST_TLS_ALT_CERT_DER,
+          download: async () => Buffer.from(TEST_TLS_ALT_CERT_PEM),
+          rootCerts: [TEST_TLS_ALT_CERT_PEM],
+          caFilePath: path.join(tempDir, 'extra-ca.pem')
         });
-        return true;
+        assert.equal(repaired, true);
+        return repaired;
       };
 
       const [res1, res2] = await Promise.all([
@@ -554,9 +666,48 @@ describe('asia.mjs 校方通訊錯誤與狀態測試', () => {
       assert.equal(res1.success, true);
       assert.equal(res2.success, true);
       assert.equal(sharedRepairCount, 1);
+      assert.equal(requestCount, 2);
+
+      // 修補結果必須實際落地快取，供下次啟動載入
+      const cachedPem = await readFile(path.join(tempDir, 'extra-ca.pem'), 'utf8');
+      assert.equal(cachedPem, TEST_TLS_ALT_CERT_PEM);
     } finally {
-      await new Promise((res) => httpsServer.close(res));
+      closeAgent();
+      await httpsServer.close();
       resetBaseUrl();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test('closeAgent 之後會以記憶體快取的中繼憑證重建信任', async () => {
+    const httpsServer = await createHttpsServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true }));
+    });
+    const tempDir = await mkdtemp(path.join(tmpdir(), 'asia-test-agent-'));
+    try {
+      setBaseUrl(httpsServer.url);
+
+      // 使用預設 getLeaf（實際讀取本機 HTTPS 伺服器葉憑證），只注入下載與根憑證
+      const repaired = await repairTlsChain({
+        download: async () => Buffer.from(TEST_TLS_CERT_PEM),
+        rootCerts: [TEST_TLS_CERT_PEM],
+        caFilePath: path.join(tempDir, 'extra-ca.pem')
+      });
+      assert.equal(repaired, true);
+
+      const first = await request('GET', 'api/agent-check');
+      assert.equal(first.success, true);
+
+      // 關閉連線池後，下一次請求必須以同一份快取憑證重建 agent 並維持信任
+      closeAgent();
+      const second = await request('GET', 'api/agent-check');
+      assert.equal(second.success, true);
+    } finally {
+      closeAgent();
+      await httpsServer.close();
+      resetBaseUrl();
+      await rm(tempDir, { recursive: true, force: true });
     }
   });
 

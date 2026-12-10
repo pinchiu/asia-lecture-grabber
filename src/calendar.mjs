@@ -7,11 +7,19 @@
  *   resdat  顯示用字串（可能夾雜 HTML 與週幾）
  * 這裡以 rescsd + stime/etime 為主、字串解析為輔，
  * 產出「日期＋週幾＋時間」都齊全的事件，供前端月曆與清單使用。
+ *
+ * 本模組是「素養標籤」與「時間區間」的單一來源：
+ *   - 素養一律經 extractLiteracies 判讀 chk4..chk7 與 chk4_flg..chk7_flg；
+ *   - 缺少結束時間時，一律以共用契約 MISSING_END_FALLBACK_MS（2 小時）補齊；
+ *   - iCal 匯出採決定性 UID 與 RFC 5545 折行，重複匯出不會產生重複事件。
  */
 
 import { MISSING_END_FALLBACK_MS } from './contract.mjs';
 
 const WEEKDAY = ['週日', '週一', '週二', '週三', '週四', '週五', '週六'];
+const ICS_UID_PREFIX = 'asia-lecture-';
+const ICS_UID_SUFFIX = '@asia.edu.tw';
+const ICS_MAX_OCTETS = 75; // RFC 5545：內容行不含 CRLF 最多 75 octets
 const pad = (n) => String(n).padStart(2, '0');
 
 /** 解析 YYYY/MM/DD、YYYY-MM-DD 或 M/D，亦支援民國年；失敗回傳 null。 */
@@ -36,12 +44,22 @@ export function parseYmd(value) {
   return null;
 }
 
-/** 取出第一個 HH:MM；失敗回傳 ''。 */
+/**
+ * 解析 HH:MM。
+ *
+ * 嚴格驗證：小時必須落在 0..23、分鐘必須落在 0..59；
+ * 格式不符（含只有一位數的分鐘、分鐘後緊接數字如 18:005）
+ * 或數值越界一律回傳 null，避免把殘缺字串誤讀成合法時間。
+ * 時間前方不得緊接數字，避免把 118:30 這類三位數小時截斷成 18:30。
+ * 支援半形與全形冒號。
+ */
 export function parseHm(value) {
-  const match = /(\d{1,2})\s*[:：]\s*(\d{2})/.exec(String(value || ''));
-  if (!match) return '';
-  const hour = Math.min(23, Math.max(0, Number(match[1])));
-  return `${pad(hour)}:${match[2]}`;
+  const match = /(?<!\d)(-?\d{1,2})\s*[:：]\s*(-?\d{2})(?!\d)/.exec(String(value ?? ''));
+  if (!match) return null;
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+  return `${pad(hour)}:${pad(minute)}`;
 }
 
 export function weekdayLabel(index) {
@@ -77,17 +95,38 @@ export function formatCapacity(row) {
 
 const isChecked = (val) => val === 'Y' || val === 'y' || val === true || val === 1 || val === '1';
 
+/** 四大素養：標籤與校方欄位基底名稱。 */
+const LITERACY_FIELDS = [
+  ['健康力', 'chk4'],
+  ['關懷力', 'chk5'],
+  ['創新力', 'chk6'],
+  ['卓越力', 'chk7']
+];
+
+/**
+ * 由校方列提取四大基本素養標籤。
+ *
+ * 校方在不同端點會回傳 chk4..chk7（字串 'Y'）或 chk4_flg..chk7_flg（可能為數值或布林），
+ * 兩者皆視為已勾選；同一個素養只回傳一次。
+ */
 export function extractLiteracies(row) {
   const list = [];
-  if (isChecked(row?.chk4) || isChecked(row?.chk4_flg)) list.push('健康力');
-  if (isChecked(row?.chk5) || isChecked(row?.chk5_flg)) list.push('關懷力');
-  if (isChecked(row?.chk6) || isChecked(row?.chk6_flg)) list.push('創新力');
-  if (isChecked(row?.chk7) || isChecked(row?.chk7_flg)) list.push('卓越力');
+  for (const [label, field] of LITERACY_FIELDS) {
+    if (isChecked(row?.[field]) || isChecked(row?.[`${field}_flg`])) {
+      list.push(label);
+    }
+  }
   return list;
 }
 
-/** 把一列清單轉成事件；沒有可解析日期就回傳 null。 */
-export function eventFromRow(row) {
+/**
+ * 把一列清單轉成事件；沒有可解析日期就回傳 null。
+ *
+ * 結束時間缺失、格式不合法或早於／等於開始時間時，
+ * 一律以開始時間加 MISSING_END_FALLBACK_MS 作為結束時間，
+ * 確保下游行事曆與衝堂判定永遠拿到合法區間。
+ */
+export function toEvent(row) {
   if (!row) return null;
   const date = parseYmd(row.rescsd) || parseYmd(row.resdat);
   if (!date) return null;
@@ -108,6 +147,9 @@ export function eventFromRow(row) {
     const [eh, em] = end.split(':').map(Number);
     endAt = new Date(year, month - 1, day, eh, em).getTime();
   }
+  if (!endAt || endAt <= startAt) {
+    endAt = startAt + MISSING_END_FALLBACK_MS;
+  }
 
   const literacies = extractLiteracies(row);
 
@@ -123,8 +165,8 @@ export function eventFromRow(row) {
     year,
     month,
     day,
-    time: start,
-    end,
+    time: start || '',
+    end: end || '',
     timeText: start ? (end ? `${start}–${end}` : start) : '全天',
     weekday,
     weekdayLabel: weekdayLabel(weekday),
@@ -139,11 +181,16 @@ export function eventFromRow(row) {
   };
 }
 
+/** 舊名稱別名；新程式請使用 toEvent。 */
+export function eventFromRow(row) {
+  return toEvent(row);
+}
+
 /** 去除重複（同 eid01 只留一筆）並依開始時間排序。 */
 export function buildCalendar(rows) {
   const byId = new Map();
   for (const row of rows || []) {
-    const event = eventFromRow(row);
+    const event = toEvent(row);
     if (!event) continue;
     const key = event.eid01 || `${event.date}-${event.title}`;
     if (!byId.has(key)) byId.set(key, event);
@@ -161,8 +208,8 @@ export function checkConflict(a, b) {
   const idB = String(b.eid01 || b.eid || '');
   if (idA && idB && idA === idB) return false;
 
-  const eventA = a.startAt !== undefined ? a : eventFromRow(a);
-  const eventB = b.startAt !== undefined ? b : eventFromRow(b);
+  const eventA = a.startAt !== undefined ? a : toEvent(a);
+  const eventB = b.startAt !== undefined ? b : toEvent(b);
   if (!eventA || !eventB || !eventA.startAt || !eventB.startAt) return false;
 
   const endA = eventA.endAt || eventA.startAt + MISSING_END_FALLBACK_MS;
@@ -177,7 +224,7 @@ export function checkConflict(a, b) {
 export function findConflicts(events = []) {
   const conflictSet = new Set();
   const list = (events || [])
-    .map((item) => (item?.startAt !== undefined ? item : eventFromRow(item)))
+    .map((item) => (item?.startAt !== undefined ? item : toEvent(item)))
     .filter((item) => item && item.startAt);
 
   for (let i = 0; i < list.length; i++) {
@@ -204,8 +251,63 @@ function escapeIcsText(text) {
     .replace(/\r?\n/g, '\\n');
 }
 
-/** 依 RFC 5545 產生標準 iCalendar (.ics) 字串，供日曆訂閱與檔案匯出。 */
-export function generateIcs(events = [], { calName = '亞洲大學通識講座' } = {}) {
+/** FNV-1a 32 位元雜湊；用於沒有課程代號時產生穩定的 UID 後綴。 */
+function fnv1a(text) {
+  const src = String(text ?? '');
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < src.length; i += 1) {
+    hash ^= src.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+/**
+ * 產生穩定且可放入 UID 的鍵值。
+ * 優先使用課程代號；沒有代號時以日期／標題／講者等固定欄位雜湊，
+ * 保證同一場次重複匯出得到相同 UID，且不依賴 Math.random。
+ */
+function stableEventKey(event) {
+  const raw = String(event?.eid01 || event?.id || event?.reseid || event?.eid || '').trim();
+  const safe = raw.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+  if (safe && /[A-Za-z0-9]/.test(safe)) return safe;
+  const seed = [event?.date || '', event?.title || '', event?.speaker || '', event?.place || ''].join('|');
+  return `h${fnv1a(seed).toString(36)}`;
+}
+
+/**
+ * 依 RFC 5545 折行：每行最多 75 octets，續行以一個空白開頭。
+ * 折行位置以 UTF-8 位元組計算，並避免切斷多位元組中文字元。
+ */
+function foldIcsLine(line) {
+  const text = String(line ?? '');
+  const bytes = Buffer.from(text, 'utf8');
+  if (bytes.length <= ICS_MAX_OCTETS) return text;
+
+  const parts = [];
+  let start = 0;
+  let limit = ICS_MAX_OCTETS;
+  while (start < bytes.length) {
+    let end = Math.min(start + limit, bytes.length);
+    while (end > start && (bytes[end] & 0xc0) === 0x80) {
+      end -= 1; // 避免落在 UTF-8 接續位元組
+    }
+    if (end === start) end = Math.min(start + limit, bytes.length);
+    parts.push(bytes.subarray(start, end).toString('utf8'));
+    start = end;
+    limit = ICS_MAX_OCTETS - 1; // 續行開頭固定一個空白，可用內容少 1 octet
+  }
+  return parts.join('\r\n ');
+}
+
+/**
+ * 依 RFC 5545 產生標準 iCalendar (.ics) 字串，供日曆訂閱與檔案匯出。
+ *
+ * - UID 格式固定為 asia-lecture-<stableKey>@asia.edu.tw，重複呼叫結果一致。
+ * - 所有內容行皆折行至 75 octets 以內，符合 RFC 5545 3.1 節。
+ * - 傳入 now 可固定 DTSTAMP 與缺少 startAt 時的基準時間，方便測試與重現。
+ */
+export function generateIcs(events = [], { calName = '亞洲大學通識講座', now = Date.now() } = {}) {
   const lines = [
     'BEGIN:VCALENDAR',
     'VERSION:2.0',
@@ -216,18 +318,27 @@ export function generateIcs(events = [], { calName = '亞洲大學通識講座' 
     'X-WR-TIMEZONE:Asia/Taipei'
   ];
 
-  const nowStamp = formatIcsDate(new Date());
+  const nowStamp = formatIcsDate(new Date(now));
 
-  for (const ev of events) {
-    const start = ev.startAt ? new Date(ev.startAt) : new Date();
-    const end = ev.endAt ? new Date(ev.endAt) : new Date(start.getTime() + MISSING_END_FALLBACK_MS);
-    const lits = (ev.literacies || []).join('、') || '一般';
+  for (const ev of events || []) {
+    if (!ev || typeof ev !== 'object') continue;
+    const startMs = Number(ev.startAt) > 0 ? Number(ev.startAt) : now;
+    let endMs = Number(ev.endAt) > 0 ? Number(ev.endAt) : 0;
+    if (!endMs || endMs <= startMs) endMs = startMs + MISSING_END_FALLBACK_MS;
+
+    const start = new Date(startMs);
+    const end = new Date(endMs);
+    // 素養允許字串或陣列；一律正規化為標籤陣列，避免非陣列輸入導致匯出中斷
+    const literacies = (Array.isArray(ev.literacies) ? ev.literacies : ev.literacies ? [ev.literacies] : [])
+      .map((item) => String(item ?? '').trim())
+      .filter(Boolean);
+    const lits = literacies.join('、') || '一般';
     const summary = `${ev.title || '校園講座'} [${lits}]`;
     const desc = `講者：${ev.speaker || '校方講師'}\n地點：${ev.place || '亞大校園'}\n基本素養：${lits}\n課程代號：${ev.eid01 || ''}`;
 
     lines.push(
       'BEGIN:VEVENT',
-      `UID:au-lecture-${ev.eid01 || Math.random().toString(36).slice(2)}@asia.edu.tw`,
+      `UID:${ICS_UID_PREFIX}${stableEventKey(ev)}${ICS_UID_SUFFIX}`,
       `DTSTAMP:${nowStamp}`,
       `DTSTART:${formatIcsDate(start)}`,
       `DTEND:${formatIcsDate(end)}`,
@@ -240,5 +351,5 @@ export function generateIcs(events = [], { calName = '亞洲大學通識講座' 
   }
 
   lines.push('END:VCALENDAR');
-  return lines.join('\r\n') + '\r\n';
+  return lines.map(foldIcsLine).join('\r\n') + '\r\n';
 }

@@ -318,6 +318,7 @@ export class Engine extends EventEmitter {
 
   async cancelTarget(id, options = {}) {
     if (!this.session?.token) throw new Error('請先登入');
+    options = options && typeof options === 'object' ? options : {};
     const target = this.targets.find((item) => item.reseid === id || item.eid01 === id || item.eid === id);
     const lec = this.lectures.find((item) => item.reseid === id || item.eid01 === id);
 
@@ -330,7 +331,7 @@ export class Engine extends EventEmitter {
       this.log('warn', `查詢已報名清單失敗：${err.message}`);
     }
 
-    const match = registeredList.find((r) =>
+    const match = (Array.isArray(registeredList) ? registeredList : []).find((r) =>
       (id && (r.eid === id || r.reseid === id || r.eid01 === id)) ||
       (options.eid && (r.eid === options.eid || r.reseid === options.eid)) ||
       (options.reseid && (r.reseid === options.reseid || r.eid === options.reseid)) ||
@@ -343,28 +344,21 @@ export class Engine extends EventEmitter {
 
     const title = match?.rescnm || target?.rescnm || lec?.rescnm || id;
 
-    // 取得校方 DeleteData 所需之加密流水代號（通常以 ID 開頭，或記錄於 eid / reseid 欄位）
-    const isEncryptedId = (val) => typeof val === 'string' && /^ID[A-Za-z0-9+/=]+$/.test(val.trim());
+    // 取得校方 DeleteData 所需之加密流水代號（僅接受以 ID 開頭之校方加密代碼）。
+    const cancelEid = resolveCancelId({ id, options, match, target, lec });
 
-    let cancelEid = '';
-    if (isEncryptedId(match?.eid)) cancelEid = match.eid.trim();
-    else if (isEncryptedId(options.eid)) cancelEid = options.eid.trim();
-    else if (isEncryptedId(id)) cancelEid = id.trim();
-    else if (isEncryptedId(match?.reseid)) cancelEid = match.reseid.trim();
-    else if (isEncryptedId(target?.eid)) cancelEid = target.eid.trim();
-    else if (isEncryptedId(options.reseid)) cancelEid = options.reseid.trim();
+    // Fail-closed：查無加密代碼時一律拒絕退選，絕不以本機狀態充當成功。
+    if (!cancelEid) {
+      const reason = listError
+        ? `無法連線已選清單（${listError.message}）`
+        : '校方清冊查無此講座之退選加密代碼（可能已退選或超過退選時限）';
+      throw new Error(`退選失敗：${reason}，請重新整理或至校方系統確認「${title}」`);
+    }
 
-    if (cancelEid) {
-      await this.api.cancelLecture(this.session.token, cancelEid);
-    } else {
-      const wasRegistered = Number(lec?.cnt_10 || 0) > 0 || target?.status === 'registered';
-      if (wasRegistered) {
-        const reason = listError
-          ? `無法連線已選清單（${listError.message}）`
-          : '校方清冊查無此講座之退選加密代碼（可能已退選或超過退選時限）';
-        throw new Error(`退選失敗：${reason}，請重新整理或至校方系統確認「${title}」`);
-      }
-      this.log('info', `校方清冊與本機皆無此報名紀錄，同步清理本機目標：${title}`);
+    // 唯有校方確認呼叫成功後，才允許變更本機狀態。
+    const result = await this.api.cancelLecture(this.session.token, cancelEid);
+    if (result && result.ok === false) {
+      throw new Error(`退選失敗：校方未確認退選成功（${result.message || '未回傳訊息'}）`);
     }
 
     if (target) {
@@ -394,8 +388,11 @@ export class Engine extends EventEmitter {
     target.doneAt = Date.now();
 
     if (status === 'registered') {
-      this.stats.registrations += 1;
-      this.log('success', `[報名成功] 搶到「${target.rescnm}」${note ? `（${note}）` : ''}`);
+      // 同一目標重複收斂為 registered 時僅累計一次，避免統計與日誌重複。
+      if (changed) {
+        this.stats.registrations += 1;
+        this.log('success', `[報名成功] 搶到「${target.rescnm}」${note ? `（${note}）` : ''}`);
+      }
     } else if (status === 'closed') {
       this.log('warn', `「${target.rescnm}」已截止報名，停止追蹤`);
     } else if (status === 'manual') {
@@ -684,6 +681,38 @@ function normalizeTarget(target) {
     addedAt: Number(target?.addedAt || 0),
     doneAt: Number(target?.doneAt || 0)
   };
+}
+
+/** 校方 DeleteData 僅接受以 ID 開頭之加密流水代號。 */
+function isEncryptedId(value) {
+  return typeof value === 'string' && /^ID[A-Za-z0-9+/=]+$/.test(value.trim());
+}
+
+/**
+ * 解析校方退選端點所需之加密流水代號。
+ *
+ * 優先序固定為：已選清單 eid、呼叫端指定 eid、原始 id、已選清單 reseid、
+ * 目標快取 eid、呼叫端指定 reseid、講座快取 eid/reseid。
+ * 任何非 `ID...` 格式之字串一律回傳空字串，由呼叫端執行 fail-closed 拒絕退選。
+ *
+ * @param {{ id?: string, options?: object, match?: object|null, target?: object|null, lec?: object|null }} input
+ * @returns {string} 去除前後空白之加密代碼；找不到時為空字串。
+ */
+export function resolveCancelId({ id = '', options = {}, match = null, target = null, lec = null } = {}) {
+  const candidates = [
+    match?.eid,
+    options?.eid,
+    id,
+    match?.reseid,
+    target?.eid,
+    options?.reseid,
+    lec?.eid,
+    lec?.reseid
+  ];
+  for (const candidate of candidates) {
+    if (isEncryptedId(candidate)) return candidate.trim();
+  }
+  return '';
 }
 
 /** apptim 例："2026/10/13-2026/10/19" -> 當天 00:00 的時間戳。 */

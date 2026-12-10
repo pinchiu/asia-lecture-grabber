@@ -6,8 +6,10 @@
  * 2. 缺少結束時間時，以開始時間加 2 小時作為預設長度。
  * 3. 四大素養與總場次畢業門檻。
  *
- * `scripts/generate-contract.mjs` 會將本檔內容產生為
- * `mobile/lib/config/contract.g.dart`；修改本檔後請執行 `npm run contract`。
+ * `scripts/generate-contract.mjs` 會將本檔內容產生為兩個唯讀轉接層：
+ * 1. `mobile/lib/config/contract.g.dart`（Flutter）
+ * 2. `public/contract.mjs`（瀏覽器原生 ESM）
+ * 修改本檔後請執行 `npm run contract`，並確認兩個目標檔零漂移。
  */
 
 export const CANCEL_SUCCESS_TEXTS = ['', '""'];

@@ -9,7 +9,33 @@
  */
 
 import { ApiError } from './asia.mjs';
+import { extractLiteracies, parseHm } from './calendar.mjs';
 import { DAY_LABELS, describeEntry, normalizeEntry } from './schedule.mjs';
+
+/** AI 服務預設逾時（毫秒）；可經 aiConfig.timeoutMs 覆寫，方便測試與自架服務。 */
+const DEFAULT_AI_TIMEOUT_MS = 45_000;
+const MIN_AI_TIMEOUT_MS = 50;
+const MAX_AI_TIMEOUT_MS = 120_000;
+
+/** 將講座清單轉為模型可讀的目錄；素養一律經 extractLiteracies 判讀。 */
+function toCatalogEntry(row) {
+  return {
+    eid01: row.eid01,
+    code: row.reseid,
+    name: row.rescnm,
+    speaker: row.teachm,
+    place: row.locale,
+    date: row.rescsd,
+    time: `${row.stime || ''}-${row.etime || ''}`,
+    status: row.canapp,
+    registrationPeriod: row.apptim,
+    capacity: row.maxstd,
+    registrants: row.selnum,
+    organizer: row.sponsr,
+    audience: row.object,
+    basicLiteracy: extractLiteracies(row).join('、') || '一般'
+  };
+}
 
 export function isAiReady(aiConfig) {
   return Boolean(aiConfig && aiConfig.enabled && aiConfig.apiKey);
@@ -44,29 +70,7 @@ export async function planTargets(aiConfig, lectures, text) {
 }
 
 async function remotePlan(aiConfig, lectures, text) {
-  const catalog = lectures.slice(0, 150).map((row) => {
-    const lits = [];
-    if (row.chk4 === 'Y') lits.push('健康力');
-    if (row.chk5 === 'Y') lits.push('關懷力');
-    if (row.chk6 === 'Y') lits.push('創新力');
-    if (row.chk7 === 'Y') lits.push('卓越力');
-    return {
-      eid01: row.eid01,
-      code: row.reseid,
-      name: row.rescnm,
-      speaker: row.teachm,
-      place: row.locale,
-      date: row.rescsd,
-      time: `${row.stime || ''}-${row.etime || ''}`,
-      status: row.canapp,
-      registrationPeriod: row.apptim,
-      capacity: row.maxstd,
-      registrants: row.selnum,
-      organizer: row.sponsr,
-      audience: row.object,
-      basicLiteracy: lits.join('、') || '一般'
-    };
-  });
+  const catalog = lectures.slice(0, 150).map(toCatalogEntry);
 
   const system = [
     '你是一位校園活動報名助理，負責依使用者需求，從「講座清單」挑選最適合報名的場次。',
@@ -113,11 +117,20 @@ async function chat(aiConfig, messages) {
   if (!/^https?:\/\//i.test(base)) {
     base = 'https://' + base;
   }
-  let endpoint = base;
+  // 先去除結尾斜線再判斷，避免 /chat/completions/ 被重複拼接
+  let endpoint = base.replace(/\/+$/, '');
   if (!endpoint.endsWith('/chat/completions')) {
-    endpoint = endpoint.replace(/\/+$/, '') + '/chat/completions';
+    endpoint += '/chat/completions';
   }
-  const url = new URL(endpoint);
+
+  let url;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    throw new ApiError(`AI 服務網址無效：${endpoint}`, { status: 0 });
+  }
+
+  const timeoutMs = clampNumber(aiConfig.timeoutMs, MIN_AI_TIMEOUT_MS, MAX_AI_TIMEOUT_MS, DEFAULT_AI_TIMEOUT_MS);
 
   let res;
   try {
@@ -133,7 +146,7 @@ async function chat(aiConfig, messages) {
         temperature: 0.2,
         response_format: { type: 'json_object' }
       }),
-      signal: AbortSignal.timeout(45_000)
+      signal: AbortSignal.timeout(timeoutMs)
     });
   } catch (err) {
     throw new ApiError(`連線 AI 服務失敗：${err?.message || err}`, { status: 0, transient: true });
@@ -168,13 +181,13 @@ export function parseJsonObject(text) {
   const str = String(text || '').trim();
   try {
     const parsed = JSON.parse(str);
-    return parsed && typeof parsed === 'object' ? parsed : {};
+    return asJsonObject(parsed);
   } catch {
     const mdMatch = /```(?:json)?\s*([\s\S]*?)\s*```/i.exec(str);
     if (mdMatch) {
       try {
         const parsed = JSON.parse(mdMatch[1].trim());
-        return parsed && typeof parsed === 'object' ? parsed : {};
+        return asJsonObject(parsed);
       } catch {
         /* 繼續嘗試括號裁切 */
       }
@@ -184,13 +197,18 @@ export function parseJsonObject(text) {
     if (start >= 0 && end > start) {
       try {
         const parsed = JSON.parse(str.slice(start, end + 1));
-        return parsed && typeof parsed === 'object' ? parsed : {};
+        return asJsonObject(parsed);
       } catch {
         /* 落空 */
       }
     }
     throw new ApiError('AI 回覆無法解析為 JSON', { status: 502 });
   }
+}
+
+/** 僅接受 JSON 物件；陣列、字串、數字等一律視為空物件。 */
+function asJsonObject(parsed) {
+  return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
 }
 
 /* ------------------------------------------------------------------ */
@@ -245,11 +263,12 @@ function heuristicPlan(lectures, text) {
     if (keywords.length && matched === 0 && !hasLiteracyFilter) continue;
 
     if (hasLiteracyFilter) {
+      const lits = extractLiteracies(row);
       let litHit = false;
-      if (wantsLiteracy.health && row.chk4 === 'Y') { score += 4; litHit = true; }
-      if (wantsLiteracy.care && row.chk5 === 'Y') { score += 4; litHit = true; }
-      if (wantsLiteracy.innovation && row.chk6 === 'Y') { score += 4; litHit = true; }
-      if (wantsLiteracy.excellence && row.chk7 === 'Y') { score += 4; litHit = true; }
+      if (wantsLiteracy.health && lits.includes('健康力')) { score += 4; litHit = true; }
+      if (wantsLiteracy.care && lits.includes('關懷力')) { score += 4; litHit = true; }
+      if (wantsLiteracy.innovation && lits.includes('創新力')) { score += 4; litHit = true; }
+      if (wantsLiteracy.excellence && lits.includes('卓越力')) { score += 4; litHit = true; }
       if (!litHit && !matched && !hasDateFilter) continue;
     }
 
@@ -415,19 +434,7 @@ const AGENT_SYSTEM = [
 ].join('\n');
 
 async function remoteAgent(aiConfig, lectures, text, now) {
-  const catalog = lectures.slice(0, 150).map((row) => ({
-    eid01: row.eid01,
-    code: row.reseid,
-    name: row.rescnm,
-    speaker: row.teachm,
-    place: row.locale,
-    date: row.rescsd,
-    time: `${row.stime || ''}-${row.etime || ''}`,
-    status: row.canapp,
-    registrationPeriod: row.apptim,
-    organizer: row.sponsr,
-    audience: row.object
-  }));
+  const catalog = lectures.slice(0, 150).map(toCatalogEntry);
 
   const local = new Date(now);
   const nowInfo = {
@@ -514,8 +521,8 @@ export function sanitizeSchedule(raw) {
     ? [...new Set(raw.days.map(Number).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))]
     : [1, 2, 3, 4, 5];
   out.days = days.length ? days.sort((a, b) => a - b) : [1, 2, 3, 4, 5];
-  out.startTime = /^\d{1,2}:\d{2}$/.test(String(raw.startTime || '')) ? String(raw.startTime) : '09:00';
-  out.stopTime = /^\d{1,2}:\d{2}$/.test(String(raw.stopTime || '')) ? String(raw.stopTime) : '18:00';
+  out.startTime = parseHm(raw.startTime) || '09:00';
+  out.stopTime = parseHm(raw.stopTime) || '18:00';
   return out;
 }
 

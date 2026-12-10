@@ -21,8 +21,6 @@
 
 import https from 'node:https';
 import http from 'node:http';
-import tls from 'node:tls';
-import crypto from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { DATA_DIR } from './storage.mjs';
@@ -31,11 +29,10 @@ import {
   USER_AGENT,
   createTlsAgent,
   downloadBinary,
-  extractAiaUrls,
+  fetchAndVerifyIntermediateCa,
   getPeerLeafCertificate,
   isTlsChainError,
-  safeVerify,
-  toPem
+  isTlsError
 } from './tls.mjs';
 
 const DEFAULT_BASE = 'https://webap.asia.edu.tw/cfd2020/';
@@ -68,6 +65,11 @@ export function resetBaseUrl() {
   buildAgent();
 }
 
+/** 目前實際使用的校方 API 根網址（含結尾斜線）。 */
+export function getBaseUrl() {
+  return currentBaseUrl;
+}
+
 const JSON_HEADERS = {
   Accept: 'application/json, text/plain, */*',
   'Content-Type': 'application/json;charset=UTF-8',
@@ -95,6 +97,7 @@ export class ApiError extends Error {
 
 let extraCaPem = '';
 let agent = null;
+const retiredAgents = new Set();
 let repairPromise = null;
 
 try {
@@ -103,22 +106,45 @@ try {
   extraCaPem = '';
 }
 
-function buildAgent() {
-  if (!USE_TLS) {
-    if (agent) {
-      try {
-        agent.destroy();
-      } catch {}
-      agent = null;
-    }
-    return;
-  }
-  if (agent) {
+/**
+ * 退役舊連線池。
+ *
+ * 不在重建當下 destroy：AIA 修復可能由某個請求在 TLS 握手途中觸發，
+ * 立即 destroy 會砍掉其他並行請求正在使用的 socket，讓它們收到 ECONNRESET
+ * （表面上看起來像網路錯誤，實際上是修復流程自己造成的）。
+ * 因此延後一個 socket timeout（30 秒）再釋放，並以 unref 計時器避免阻擋程式結束。
+ * @param {https.Agent|null} current
+ */
+function retireAgent(current) {
+  if (!current) return;
+  retiredAgents.add(current);
+  const timer = setTimeout(() => {
+    retiredAgents.delete(current);
     try {
-      agent.destroy();
+      current.destroy();
+    } catch {}
+  }, 30_000);
+  timer.unref?.();
+}
+
+function buildAgent() {
+  retireAgent(agent);
+  agent = USE_TLS ? createTlsAgent(extraCaPem) : null;
+}
+
+/**
+ * 關閉並釋放 TLS KeepAlive 連線池（含已退役者）；可重複呼叫。
+ * 僅關閉連線，不會清除已快取的中繼憑證，下次請求會以同一信任設定重建。
+ */
+export function closeAgent() {
+  const targets = agent ? [agent, ...retiredAgents] : [...retiredAgents];
+  agent = null;
+  retiredAgents.clear();
+  for (const target of targets) {
+    try {
+      target.destroy();
     } catch {}
   }
-  agent = createTlsAgent(extraCaPem);
 }
 
 function getAgent() {
@@ -129,60 +155,33 @@ function getAgent() {
 
 /**
  * 修復憑證鏈：抓取 AIA 中繼憑證，驗證其鏈路後加入信任並快取。
- * 支援透過參數注入自訂獲取邏輯以利單元測試。
+ * 下載與驗證由 tls.mjs 的 fetchAndVerifyIntermediateCa 負責（單一驗證來源），
+ * 本函式只處理快取寫入與連線池重建，並支援參數注入以利單元測試。
  * @returns {Promise<boolean>} 是否成功修復
  */
 export async function repairTlsChain({
   getLeaf = () => getPeerLeafCertificate(currentBaseUrl),
   download = downloadBinary,
-  rootCerts = tls.rootCertificates,
+  rootCerts,
   caFilePath = EXTRA_CA_FILE
 } = {}) {
   if (!USE_TLS) return false;
   try {
     const leafRaw = await getLeaf();
     if (!leafRaw) return false;
-    const urls = extractAiaUrls(leafRaw);
-    if (!urls.length) return false;
 
-    const leafCert = new crypto.X509Certificate(toPem(leafRaw));
-    const roots = rootCerts.map((pem) => (pem instanceof crypto.X509Certificate ? pem : new crypto.X509Certificate(pem)));
+    const candidate = await fetchAndVerifyIntermediateCa({ leaf: leafRaw, download, rootCerts });
+    if (!candidate) return false;
 
-    for (const url of urls) {
-      let candidate;
-      try {
-        candidate = toPem(await download(url));
-      } catch {
-        continue;
-      }
-      if (!candidate) continue;
-
-      let interCert;
-      try {
-        interCert = new crypto.X509Certificate(candidate);
-      } catch {
-        continue;
-      }
-
-      // 1) 中繼憑證必須確實簽發了這張葉憑證
-      if (leafCert.issuer !== interCert.subject) continue;
-      if (!safeVerify(leafCert, interCert.publicKey)) continue;
-
-      // 2) 中繼憑證本身必須由受信任根憑證簽發
-      const trustedRoot = roots.some(
-        (root) => root.subject === interCert.issuer && safeVerify(interCert, root.publicKey)
-      );
-      if (!trustedRoot) continue;
-
-      extraCaPem = candidate;
-      buildAgent();
-      try {
-        await mkdir(path.dirname(caFilePath), { recursive: true });
-        await writeFile(caFilePath, candidate, 'utf8');
-      } catch {}
-      return true;
+    extraCaPem = candidate;
+    buildAgent();
+    try {
+      await mkdir(path.dirname(caFilePath), { recursive: true });
+      await writeFile(caFilePath, candidate, 'utf8');
+    } catch {
+      // 快取寫入失敗不影響本次修復；下次啟動會重新向 AIA 取得。
     }
-    return false;
+    return true;
   } catch {
     return false;
   }
@@ -235,8 +234,8 @@ export function toApiError(err) {
   if (code === 'EAI_AGAIN') return new ApiError('DNS 查詢失敗（暫時無法解析校方網址）', { status: 0, transient: true });
   if (code === 'ECONNREFUSED' || code === 'ECONNRESET' || code === 'ENETUNREACH' || code === 'EHOSTUNREACH')
     return new ApiError(`網路連線失敗（${code}）`, { status: 0, transient: true });
-  if (/CERT|SSL|TLS/i.test(code + msg))
-    return new ApiError(`TLS 憑證驗證失敗（${code || msg}）`, { status: 0, transient: true });
+  // TLS 錯誤分類只有一個來源（tls.mjs 的 isTlsError），避免此處與分類器各自維護白名單。
+  if (isTlsError(err)) return new ApiError(`TLS 憑證驗證失敗（${code || msg}）`, { status: 0, transient: true });
   return new ApiError(`網路連線失敗：${msg || err || '未知錯誤'}`, { status: 0, transient: true });
 }
 
