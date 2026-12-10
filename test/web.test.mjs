@@ -26,6 +26,7 @@ import {
   computeGraduationStats,
   countdown,
   esc,
+  extractLiteracies,
   findConflict,
   lectureTimeRange,
   parseHm,
@@ -150,13 +151,14 @@ describe('web 共用契約與零硬編碼', () => {
     assert.match(coreSource, /MISSING_END_FALLBACK_MS/);
   });
 
-  it('匯出計畫約定的 10 個純函式，且不含 Node 專屬 API', async () => {
+  it('匯出計畫約定的 11 個純函式，且不含 Node 專屬 API', async () => {
     const mod = await import('../public/domain/core.mjs');
     assert.deepEqual(Object.keys(mod).sort(), [
       'buildIcs',
       'computeGraduationStats',
       'countdown',
       'esc',
+      'extractLiteracies',
       'findConflict',
       'lectureTimeRange',
       'parseHm',
@@ -485,6 +487,21 @@ describe('selectCalendarSource 行事曆來源語意', () => {
   it('前端快取有資料時優先使用', () => {
     const local = [{ eid01: 'LOCAL' }];
     assert.equal(selectCalendarSource(local, snapshot), local);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* extractLiteracies                                                          */
+/* -------------------------------------------------------------------------- */
+
+describe('extractLiteracies 素養標籤提取', () => {
+  it('同時辨識 chk4..chk7 與 chk4_flg..chk7_flg，並回傳中文素養名稱', () => {
+    assert.deepEqual(extractLiteracies({ chk4_flg: 'Y', chk6: 'Y' }), ['健康力', '創新力']);
+  });
+
+  it('前端直接使用領域模組，不再自行硬編碼旗標對應', () => {
+    assert.match(appSource, /extractLiteracies/);
+    assert.ok(!appSource.includes('getLectureLiteracies'), 'app.js 不應保留重複的素養解析實作');
   });
 });
 

@@ -12,6 +12,7 @@ import {
   computeGraduationStats,
   countdown,
   esc,
+  extractLiteracies,
   findConflict,
   pickOptimalPlan,
   selectCalendarSource
@@ -666,16 +667,6 @@ function nextScheduleText(ts) {
   return left ? tf('sched_next_fmt', { at, left }) : at;
 }
 
-function getLectureLiteracies(row) {
-  const list = [];
-  const isChecked = (val) => val === 'Y' || val === 'y' || val === true || val === 1 || val === '1';
-  if (isChecked(row?.chk4) || isChecked(row?.chk4_flg)) list.push('健康力');
-  if (isChecked(row?.chk5) || isChecked(row?.chk5_flg)) list.push('關懷力');
-  if (isChecked(row?.chk6) || isChecked(row?.chk6_flg)) list.push('創新力');
-  if (isChecked(row?.chk7) || isChecked(row?.chk7_flg)) list.push('卓越力');
-  return list;
-}
-
 /** 素養中文標籤轉目前語言；用於純文字課表、日曆標題等不走 badge 的位置。 */
 const LITERACY_I18N = {
   健康力: 'lit_health',
@@ -876,7 +867,7 @@ function recommendOptimalLectures() {
     descEl.textContent = tf('rec_summary', { list: neededSummary, n: picks.length });
     listEl.innerHTML = picks
       .map((row) => {
-        const lits = getLectureLiteracies(row);
+        const lits = extractLiteracies(row);
         const when = cleanHtml(row.resdat);
         const canapp = row.canapp === 'Y' ? t('st_Y') : t('rec_waitlist');
         return `
@@ -1397,7 +1388,7 @@ function renderAgent(snap) {
           const row = S.lectures.find((item) => item.eid01 === pick.eid01);
           const name = row ? row.rescnm : pick.eid01;
           const when = row ? cleanHtml(row.resdat) : '';
-          const lits = row ? getLectureLiteracies(row) : [];
+          const lits = row ? extractLiteracies(row) : [];
           return `<li><span class="pick-name">${esc(name)}</span>${renderLiteracyBadges(lits)}${
             when ? `<span class="pick-when">${esc(when)}</span>` : ''
           }${pick.reason ? `<span class="pick-why">${esc(pick.reason)}</span>` : ''}</li>`;
@@ -1504,7 +1495,7 @@ function visibleLectures() {
 
   return S.lectures.filter((row) => {
     const canapp = String(row.canapp || '');
-    const lits = getLectureLiteracies(row);
+    const lits = extractLiteracies(row);
 
     // 已額滿預設不顯示，除非勾選「顯示已額滿」或特定篩選狀態
     if (canapp === 'F' && !S.showFull && S.statusFilter !== 'F') return false;
@@ -1630,7 +1621,7 @@ function renderLectures(snap) {
       }
       const actionHtml = `<div class="btn-group">${actions.join(' ')}</div>`;
 
-      const lits = getLectureLiteracies(row);
+      const lits = extractLiteracies(row);
       const litBadges = renderLiteracyBadges(lits);
 
       return `

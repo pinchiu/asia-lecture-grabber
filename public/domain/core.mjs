@@ -25,6 +25,9 @@ const LITERACY_DEFS = [
 /** 素養中文標籤 → 識別碼，供伺服器已轉換的事件（`literacies` 陣列）反查。 */
 const LITERACY_BY_NAME = new Map(LITERACY_DEFS.map((def) => [def.name, def.id]));
 
+/** 素養識別碼 → 中文標籤，供 `extractLiteracies` 轉回 UI 顯示名稱。 */
+const LITERACY_NAME_BY_ID = new Map(LITERACY_DEFS.map((def) => [def.id, def.name]));
+
 /** 補零至兩位數。 */
 const pad2 = (value) => String(value).padStart(2, '0');
 
@@ -284,6 +287,22 @@ function literacyIds(row) {
 }
 
 /**
+ * 由事件或校方列取出素養中文名稱（去重）。
+ *
+ * 辨識 `chk4..chk7` 與 `chk4_flg..chk7_flg` 兩組旗標；若事件已由伺服器轉換，
+ * 則直接採用 `literacies` 陣列。回傳值一律為 `LITERACY_DEFS` 定義的中文標籤，
+ * 前端不可再自行硬編碼欄位與標籤的對應關係。
+ *
+ * @param {Record<string, unknown>} row
+ * @returns {string[]}
+ */
+export function extractLiteracies(row) {
+  return literacyIds(row)
+    .map((id) => LITERACY_NAME_BY_ID.get(id))
+    .filter(Boolean);
+}
+
+/**
  * 計算四大素養畢業門檻進度。
  *
  * 門檻預設取自共用契約 `GRADUATION_THRESHOLDS`，可被伺服器回傳的
@@ -443,7 +462,9 @@ export function pickOptimalPlan({ stats, candidates, calendar, filter } = {}) {
       if (b.startAt === Number.POSITIVE_INFINITY) return -1;
       return a.startAt - b.startAt;
     }
-    return a.id.localeCompare(b.id);
+    // 以字串碼元排序而非 localeCompare，保證跨語系環境得到完全相同的推薦順序。
+    if (a.id === b.id) return 0;
+    return a.id < b.id ? -1 : 1;
   });
 
   const allCovered = () => LITERACY_DEFS.every((def) => (remaining[def.id] || 0) <= 0);
