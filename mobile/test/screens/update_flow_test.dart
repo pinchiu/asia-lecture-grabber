@@ -119,7 +119,7 @@ void main() {
     expect(observer.pushedRoutes.last, isA<CupertinoPageRoute<dynamic>>());
 
     expect(find.byType(SettingsScreen), findsOneWidget);
-    expect(find.text('目前版本 v1.4.1'), findsOneWidget);
+    expect(find.text('目前版本 v${UpdateService.currentVersion}'), findsOneWidget);
     expect(find.text('最新版本 v9.9.9'), findsOneWidget);
     expect(find.text('更新內容'), findsOneWidget);
     expect(find.text('修正若干問題\n提升下載穩定性'), findsOneWidget);
