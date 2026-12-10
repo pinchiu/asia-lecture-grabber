@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  node:
+    name: Node backend, MCP and shared contract
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Report toolchain versions
+        run: |
+          node --version
+          npm --version
+
+      - name: Syntax check every JavaScript source
+        run: |
+          find src public scripts test -type f \( -name '*.mjs' -o -name '*.js' \) -print0 \
+            | xargs -0 -n1 node --check
+
+      - name: Run Node test suites
+        run: npm test
+
+      - name: Regenerate shared contract
+        run: npm run contract
+
+      - name: Fail when generated contract files drift
+        run: |
+          if [ -n "$(git status --porcelain -- mobile/lib/config/contract.g.dart public/contract.mjs)" ]; then
+            echo "::error::Generated contract files are out of date. Run npm run contract and commit the result."
+            git --no-pager diff -- mobile/lib/config/contract.g.dart public/contract.mjs
+            exit 1
+          fi
+
+  flutter:
+    name: Flutter mobile app
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Report Flutter version
+        run: flutter --version
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Run Flutter tests
+        run: flutter test
+
+      - name: Analyze Dart codebase
+        run: flutter analyze --no-fatal-infos

@@ -54,6 +54,17 @@ const LITERACIES = [
 ];
 
 /**
+ * 篩選器與列舉值的單一來源。
+ *
+ * 工具 schema 與執行期驗證共用同一組常數，避免說明文件與實際行為各自漂移；
+ * 新增素養或狀態碼時只需改這裡。
+ */
+const LITERACY_FILTERS = [...LITERACIES.map((lit) => lit.label), '一般'];
+const STATUS_CODES = ['Y', 'F', 'N1', 'N2', 'C', 'D'];
+const BFREE_VALUES = ['Y', 'N'];
+const TARGET_ACTIONS = ['add', 'remove', 'clear_finished', 'list'];
+
+/**
  * 參數缺失或格式錯誤。呼叫端會轉為 JSON-RPC -32602。
  */
 class InvalidParamError extends Error {
@@ -61,6 +72,66 @@ class InvalidParamError extends Error {
     super(message);
     this.name = 'InvalidParamError';
   }
+}
+
+/**
+ * 呼叫不存在的工具。屬於 JSON-RPC 協定層錯誤（-32602），
+ * 與工具執行失敗（isError: true）明確區分。
+ */
+class UnknownToolError extends Error {
+  constructor(name, knownNames = []) {
+    super(`未知的工具名稱：${name}`);
+    this.name = 'UnknownToolError';
+    this.knownNames = knownNames;
+  }
+}
+
+/**
+ * 以不分大小寫方式讀取 HTTP 標頭。
+ *
+ * Node 的 IncomingHttpHeaders 會轉小寫，但 stdio 或測試可傳入任意大小寫之物件，
+ * 因此統一在這裡正規化，避免 `Mcp-Method` 與 `mcp-method` 行為不一致。
+ *
+ * @param {object|undefined} headers
+ * @param {string} name
+ */
+function readHeader(headers, name) {
+  if (!headers || typeof headers !== 'object') return undefined;
+  if (headers[name] !== undefined) return headers[name];
+  const lower = String(name).toLowerCase();
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === lower) return headers[key];
+  }
+  return undefined;
+}
+
+/**
+ * 判斷是否為 JSON-RPC 2.0 通知（合法請求但缺少 id 欄位）。
+ * 通知只執行副作用，伺服器不得回傳任何內容（含錯誤）。
+ *
+ * @param {unknown} message
+ */
+function isJsonRpcNotification(message) {
+  return (
+    Boolean(message) &&
+    typeof message === 'object' &&
+    !Array.isArray(message) &&
+    typeof message.method === 'string' &&
+    !Object.prototype.hasOwnProperty.call(message, 'id')
+  );
+}
+
+/**
+ * 將使用者輸入轉為受限整數；非數字一律視為參數錯誤，避免 NaN 靜默截斷結果。
+ *
+ * @param {unknown} value
+ * @param {{ fallback: number, min: number, max: number, field: string }} options
+ */
+function clampInteger(value, { fallback, min, max, field }) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n)) throw new InvalidParamError(`${field} 必須是整數`);
+  return Math.max(min, Math.min(Math.trunc(n), max));
 }
 
 export const MCP_TOOLS = [
@@ -77,12 +148,12 @@ export const MCP_TOOLS = [
         },
         literacy: {
           type: 'string',
-          enum: ['健康力', '關懷力', '創新力', '卓越力', '一般'],
+          enum: LITERACY_FILTERS,
           description: '篩選特定素養類別'
         },
         status: {
           type: 'string',
-          enum: ['Y', 'F', 'N1', 'N2', 'C', 'D'],
+          enum: STATUS_CODES,
           description: '篩選報名狀態：Y(可報名)、F(已額滿)、N1(未開放)、N2(已截止)、C(現場報名)'
         },
         refresh: {
@@ -131,7 +202,7 @@ export const MCP_TOOLS = [
         },
         bfree: {
           type: 'string',
-          enum: ['Y', 'N'],
+          enum: BFREE_VALUES,
           description: '本次報名的無障礙空間需求（預設沿用本機設定）'
         }
       },
@@ -168,7 +239,7 @@ export const MCP_TOOLS = [
       properties: {
         action: {
           type: 'string',
-          enum: ['add', 'remove', 'clear_finished', 'list'],
+          enum: TARGET_ACTIONS,
           description: '操作類型'
         },
         eid01: {
@@ -216,8 +287,24 @@ function engineTaskView(engine) {
 
 /**
  * 處理單一 JSON-RPC 2.0 請求（符合 MCP 2026-07-28 無狀態協定規範）。
+ *
+ * 通知（notification）只執行副作用並回傳 null，符合 JSON-RPC 2.0
+ * 「伺服器不得回應通知」之規定；其餘請求一律回傳對應 id 的結果或錯誤。
  */
 export async function handleJsonRpcMessage(message, context = {}) {
+  const response = await dispatchJsonRpcMessage(message, context);
+
+  if (response !== null && isJsonRpcNotification(message)) {
+    return null;
+  }
+
+  return response;
+}
+
+/**
+ * 實際分派 JSON-RPC 方法。與對外介面分離，讓通知語意可統一在單一出口處理。
+ */
+async function dispatchJsonRpcMessage(message, context = {}) {
   if (!message || typeof message !== 'object') {
     return {
       jsonrpc: '2.0',
@@ -227,8 +314,8 @@ export async function handleJsonRpcMessage(message, context = {}) {
   }
 
   const headers = context.headers || {};
-  const headerMethod = headers['mcp-method'] || headers['Mcp-Method'];
-  const headerName = headers['mcp-name'] || headers['Mcp-Name'];
+  const headerMethod = readHeader(headers, 'mcp-method');
+  const headerName = readHeader(headers, 'mcp-name');
 
   const id = message.id ?? null;
   const method = String(message.method || headerMethod || '').trim();
@@ -344,6 +431,20 @@ export async function handleJsonRpcMessage(message, context = {}) {
           };
         }
 
+        if (err?.name === 'UnknownToolError') {
+          // 未知工具屬協定層錯誤（-32602），不可偽裝成一般工具執行失敗，
+          // 否則代理會誤以為工具存在但暫時失效而反覆重試。
+          return {
+            jsonrpc: '2.0',
+            id,
+            error: {
+              code: -32602,
+              message: err.message,
+              data: { knownTools: err.knownNames }
+            }
+          };
+        }
+
         return {
           jsonrpc: '2.0',
           id,
@@ -439,13 +540,16 @@ export async function handleJsonRpcMessage(message, context = {}) {
             error: { code: TASK_NOT_FOUND_CODE, message: '本機引擎尚未就緒' }
           };
         }
-        engine.stop();
+        const wasRunning = Boolean(engine.running);
+        engine.stop('MCP 任務取消');
         return {
           jsonrpc: '2.0',
           id,
           result: {
             taskId,
             cancelled: true,
+            wasRunning,
+            status: 'cancelled',
             message: '搶課輪詢器已成功停止',
             _meta: {
               protocolVersion: MCP_PROTOCOL_VERSION
@@ -521,6 +625,13 @@ async function executeTool(name, args = {}, context = {}) {
 
   switch (name) {
     case 'asia_list_lectures': {
+      if (args.literacy !== undefined && !LITERACY_FILTERS.includes(args.literacy)) {
+        throw new InvalidParamError(`literacy 必須是 ${LITERACY_FILTERS.join('、')} 之一`);
+      }
+      if (args.status !== undefined && !STATUS_CODES.includes(args.status)) {
+        throw new InvalidParamError(`status 必須是 ${STATUS_CODES.join('、')} 之一`);
+      }
+
       const rows = await ensureLectureRows(api, engine, token, { refresh: args.refresh === true });
 
       let filtered = rows;
@@ -547,7 +658,7 @@ async function executeTool(name, args = {}, context = {}) {
         });
       }
 
-      const limit = Math.max(1, Math.min(Number(args.limit || 50), 200));
+      const limit = clampInteger(args.limit, { fallback: 50, min: 1, max: 200, field: 'limit' });
       const result = filtered.slice(0, limit).map((r) => ({
         eid01: r.eid01,
         code: r.reseid,
@@ -632,8 +743,8 @@ async function executeTool(name, args = {}, context = {}) {
 
     case 'asia_register_lecture': {
       if (!args.eid01) throw new InvalidParamError('缺少必要參數：eid01');
-      if (args.bfree !== undefined && args.bfree !== 'Y' && args.bfree !== 'N') {
-        throw new InvalidParamError('bfree 必須為 Y 或 N');
+      if (args.bfree !== undefined && !BFREE_VALUES.includes(args.bfree)) {
+        throw new InvalidParamError(`bfree 必須為 ${BFREE_VALUES.join(' 或 ')}`);
       }
       if (!engine) throw new Error('本機引擎尚未就緒');
       if (!token) throw new Error('請先於搶課助手登入帳號');
@@ -676,6 +787,9 @@ async function executeTool(name, args = {}, context = {}) {
     case 'asia_manage_targets': {
       if (!engine) throw new Error('搶課引擎尚未就緒');
       const action = args.action;
+      if (!TARGET_ACTIONS.includes(action)) {
+        throw new InvalidParamError(`不支援的 action：${action}`);
+      }
 
       if (action === 'list') {
         return { targets: engine.targetsView() };
@@ -702,7 +816,7 @@ async function executeTool(name, args = {}, context = {}) {
 
     case 'asia_get_engine_status': {
       if (!engine) throw new Error('搶課引擎尚未就緒');
-      const limit = Math.max(1, Math.min(Number(args.logLimit || 20), 100));
+      const limit = clampInteger(args.logLimit, { fallback: 20, min: 1, max: 100, field: 'logLimit' });
       const logs = engine.logs.slice(-limit);
       return {
         session: engine.sessionView(),
@@ -712,7 +826,7 @@ async function executeTool(name, args = {}, context = {}) {
     }
 
     default:
-      throw new Error(`未知的工具名稱：${name}`);
+      throw new UnknownToolError(name, MCP_TOOLS.map((tool) => tool.name));
   }
 }
 
@@ -782,18 +896,28 @@ export function createStdioLineHandler(context, write = (text) => process.stdout
     const trimmed = String(line || '').trim();
     if (!trimmed) return;
 
+    let message;
     try {
-      const message = JSON.parse(trimmed);
+      message = JSON.parse(trimmed);
+    } catch {
+      // 只有真正的 JSON 解析失敗才回報 -32700。
+      write(JSON.stringify(parseErrorResponse()) + '\n');
+      return;
+    }
+
+    try {
       const response = await handleJsonRpcMessage(message, context);
       if (response !== null) {
         write(JSON.stringify(response) + '\n');
       }
-    } catch {
+    } catch (err) {
+      // 解析成功但分派過程意外拋錯，屬內部錯誤 -32603，
+      // 不可誤標為解析錯誤，否則呼叫端會反覆修正格式而無法排查。
       write(
         JSON.stringify({
           jsonrpc: '2.0',
-          id: null,
-          error: { code: -32700, message: '解析錯誤：JSON 格式不正確' }
+          id: message?.id ?? null,
+          error: { code: -32603, message: `內部錯誤：${err?.message || err}` }
         }) + '\n'
       );
     }
@@ -802,6 +926,15 @@ export function createStdioLineHandler(context, write = (text) => process.stdout
   return (line) => {
     queue = queue.then(() => handleLine(line)).catch(() => {});
     return queue;
+  };
+}
+
+/** JSON-RPC 2.0 解析錯誤回應；文字與 HTTP 端點保持一致。 */
+function parseErrorResponse() {
+  return {
+    jsonrpc: '2.0',
+    id: null,
+    error: { code: -32700, message: '解析錯誤：JSON 格式不正確' }
   };
 }
 

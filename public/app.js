@@ -1,4 +1,22 @@
-/* 亞洲大學講座自動報名助手與畢業素養門檻追蹤 — 前端邏輯（vanilla JS，無外部建置依賴） */
+/*
+ * 亞洲大學講座自動報名助手與畢業素養門檻追蹤 — 前端邏輯。
+ *
+ * 本檔只負責 DOM 綁定、資料輪詢與畫面渲染；所有純計算（日期解析、時間區間、
+ * 衝堂判定、素養統計、最速畢業路線、iCal 產生）一律來自 ./domain/core.mjs，
+ * 校方行為契約（畢業門檻、缺少結束時間的預設長度）一律來自 ./contract.mjs，
+ * 避免前端成為第三份硬編碼來源。
+ */
+
+import {
+  buildIcs,
+  computeGraduationStats,
+  countdown,
+  esc,
+  findConflict,
+  pickOptimalPlan,
+  selectCalendarSource
+} from './domain/core.mjs';
+import { GRADUATION_THRESHOLDS, MISSING_END_FALLBACK_MS } from './contract.mjs';
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => [...document.querySelectorAll(sel)];
@@ -41,15 +59,15 @@ const I18N = {
 
     grad_tag: '畢業指標',
     grad_title: '通識講座畢業門檻進度',
-    grad_desc: '在學期間必須累積至少 <b>8 場次</b>，且四大基本素養各至少符合 2 次：健康力 ≥ 2、關懷力 ≥ 2、創新力 ≥ 2、卓越力 ≥ 2。',
+    grad_desc: '在學期間必須累積至少 <b>{total} 場次</b>，且四大基本素養各至少符合 {per} 次：健康力 ≥ {per}、關懷力 ≥ {per}、創新力 ≥ {per}、卓越力 ≥ {per}。',
     btn_recommend: '智慧推薦補齊缺額 ›',
     btn_past_records: '歷年累計補登',
     btn_view_calendar: '查看個人行程 ›',
     grad_fulfilled: '通識講座畢業門檻：已達成',
     grad_total_title: '總累積場次',
-    grad_threshold_sub: '畢業門檻底限 8 場',
+    grad_threshold_sub: '畢業門檻底限 {total} 場',
     grad_met: '已達標',
-    grad_met_total: '已達標 (≥8)',
+    grad_met_total: '已達標 (≥{n})',
     grad_need_times: '尚缺 {n} 次',
     grad_need_lectures: '尚缺 {n} 場',
     filter_lit_btn: '只看{lit}講座 ›',
@@ -128,6 +146,7 @@ const I18N = {
     label_password: '密碼',
     label_idlast4: '身分證字號末四碼',
     label_remember: '記住帳密（以純文字存於本機 data/config.json）',
+    password_saved_placeholder: '●●●●●●●●（已儲存，留空＝使用記住密碼）',
     btn_login: '登入校方系統並驗證身份',
     sec_settings_title: '搶課設定與無障礙需求',
     label_interval: '監控頻率（秒／次）',
@@ -157,6 +176,64 @@ const I18N = {
     lit_innovation: '創新力',
     lit_excellence: '卓越力',
     lit_none: '一般',
+
+    /* 動態文案模板：英文介面不得洩漏中文單位或全形標點 */
+    fmt_unset: '（未設定）',
+    fmt_stamp: '{m}/{d}（週{w}） {hh}:{mm}',
+    day_fmt: '週{d}',
+    every_day: '每天',
+    no_weekday: '未選星期',
+    list_sep: '、',
+    sched_label_sep: '｜',
+    sched_none: '無排程',
+    sched_closed: '已關閉',
+    sched_prefix: '排程：',
+    sched_toggle_on: '啟用',
+    sched_toggle_off: '停用',
+    sched_remove: '刪除排程',
+    sched_last_start: '上次啟動 {time}',
+    sched_desc_open: '開放前 {n} 秒自動啟動',
+    sched_desc_at: '{at} 自動啟動',
+    sched_desc_at_stop: '{at} 自動啟動，{stop} 停止',
+    sched_desc_weekly: '{days} {start}–{end}',
+    telem_state_live: '毫秒監控中',
+    telem_sub_live: '持續輪詢搶票中',
+    telem_state_idle: '待機中',
+    telem_sub_idle: '等待啟動搶課',
+    telem_interval_fmt: '{s}s / 次',
+    telem_targets_fmt: '{n} 場目標',
+    telem_done_fmt: '已成功搶到 {n} 場',
+    telem_soon: '即將開放',
+    telem_until_open: '後開放報名',
+    cal_month_fmt: '{y} 年 {m} 月',
+    bridge_targets_fmt: '目前已選取 {n} 場搶課目標，可點擊切換至排程中心設定啟動時機。',
+    lectures_empty_filter: '沒有符合篩選條件的講座。',
+    lectures_empty_none: '尚未取得講座清單，請稍候或點擊重新整理。',
+    conflict_unknown: '已報名講座',
+    grad_partial_fmt: '總數達標，但{list}',
+    grad_incomplete_fmt: '未達標（{list}）',
+    grad_total_short: '總場次不足',
+    rec_deficiency_fmt: '{lit}缺{n}次',
+    rec_summary: '針對你目前的缺額（{list}），系統已精選出以下 {n} 場最速畢業選課路線：',
+    rec_none: '目前開放的講座中，暫時沒有能補齊你缺少素養的場次，建議稍後再查看新開放講座。',
+    rec_empty_list: '暫無符合推薦條件的講座。',
+    rec_waitlist: '已額滿（候補搶票）',
+    agent_source_ai: 'AI 智慧規劃',
+    agent_source_rules: '本機素養規則',
+    agent_no_schedule: '這次不建立排程',
+    agent_no_pick: '沒有挑到符合條件的講座',
+    sched_next_fmt: '{at}・還有 {left}',
+    logs_empty: '尚無執行紀錄。',
+    account_verified: '身分末四碼已驗證',
+    account_unverified: '尚未驗證身分末四碼',
+    account_logged_in_fmt: '已登入：{name}（{id}，{role}） · {verified}',
+    account_password_saved: '本機已記住密碼（伺服器重啟將自動登入）',
+    account_saved_fmt: '已記住帳號：{name}',
+    account_saved_password_hint: '（已記住密碼，可直接點擊登入）',
+    btn_logout: '登出',
+    lectures_code_fmt: '代號 {code}',
+    schedule_copy_title: '【亞洲大學通識講座行程表】',
+    status_unknown: '狀態未知',
 
     st_Y: '可報名',
     st_F: '已額滿',
@@ -195,15 +272,15 @@ const I18N = {
 
     grad_tag: 'Graduation Metric',
     grad_title: 'General Lecture Graduation Progress',
-    grad_desc: 'Requires at least <b>8 lectures</b> total and >= 2 in each of the 4 literacies: Health >= 2, Care >= 2, Innovation >= 2, Excellence >= 2.',
+    grad_desc: 'Requires at least <b>{total} lectures</b> total and >= {per} in each of the 4 literacies: Health >= {per}, Care >= {per}, Innovation >= {per}, Excellence >= {per}.',
     btn_recommend: 'Smart Recommendation ›',
     btn_past_records: 'Past Credits',
     btn_view_calendar: 'View My Schedule ›',
     grad_fulfilled: 'Graduation Requirement: Fulfilled',
     grad_total_title: 'Total Lectures',
-    grad_threshold_sub: 'Minimum 8 lectures required',
+    grad_threshold_sub: 'Minimum {total} lectures required',
     grad_met: 'Met',
-    grad_met_total: 'Met (≥8)',
+    grad_met_total: 'Met (≥{n})',
     grad_need_times: 'Need {n}',
     grad_need_lectures: 'Need {n}',
     filter_lit_btn: 'Only {lit} ›',
@@ -282,6 +359,7 @@ const I18N = {
     label_password: 'Password',
     label_idlast4: 'ID Last 4 Digits',
     label_remember: 'Remember Credentials (Plaintext in local data/config.json)',
+    password_saved_placeholder: '●●●●●●●● (saved, leave blank to reuse)',
     btn_login: 'Login & Verify Identity',
     sec_settings_title: 'Grab Settings & Accessibility',
     label_interval: 'Poll Interval (sec/cycle)',
@@ -312,6 +390,64 @@ const I18N = {
     lit_excellence: 'Excellence',
     lit_none: 'General',
 
+    /* 動態文案模板：與中文鍵一一對應，缺一鍵即視為 i18n 漏翻 */
+    fmt_unset: '(not set)',
+    fmt_stamp: '{m}/{d} ({w}) {hh}:{mm}',
+    day_fmt: '{d}',
+    every_day: 'Every day',
+    no_weekday: 'No weekday selected',
+    list_sep: ', ',
+    sched_label_sep: ' | ',
+    sched_none: 'No Schedule',
+    sched_closed: 'Disabled',
+    sched_prefix: 'Sched: ',
+    sched_toggle_on: 'Enable',
+    sched_toggle_off: 'Disable',
+    sched_remove: 'Delete schedule',
+    sched_last_start: 'Last start {time}',
+    sched_desc_open: 'Auto-start {n}s before opening',
+    sched_desc_at: 'Auto-start at {at}',
+    sched_desc_at_stop: 'Auto-start at {at}, stop at {stop}',
+    sched_desc_weekly: '{days} {start}–{end}',
+    telem_state_live: 'Millisecond Monitor',
+    telem_sub_live: 'Polling continuously',
+    telem_state_idle: 'Standby',
+    telem_sub_idle: 'Waiting to start',
+    telem_interval_fmt: '{s}s / cycle',
+    telem_targets_fmt: '{n} targets',
+    telem_done_fmt: '{n} grabbed',
+    telem_soon: 'Opening soon',
+    telem_until_open: ' until registration opens',
+    cal_month_fmt: '{m}/{y}',
+    bridge_targets_fmt: '{n} targets selected. Switch to Target Center to configure the start time.',
+    lectures_empty_filter: 'No lectures match the current filters.',
+    lectures_empty_none: 'Lecture catalog not loaded yet. Please wait or tap Refresh.',
+    conflict_unknown: 'registered lecture',
+    grad_partial_fmt: 'Total met, but {list}',
+    grad_incomplete_fmt: 'Incomplete ({list})',
+    grad_total_short: 'insufficient total',
+    rec_deficiency_fmt: '{lit} missing {n}',
+    rec_summary: 'Based on your gaps ({list}), here are the {n} fastest lectures to graduation:',
+    rec_none: 'No currently open lecture can fill your missing literacies. Please check back later.',
+    rec_empty_list: 'No lecture matches the recommendation criteria.',
+    rec_waitlist: 'Full (waitlist)',
+    agent_source_ai: 'AI Plan',
+    agent_source_rules: 'Local Rule Plan',
+    agent_no_schedule: 'No schedule will be created',
+    agent_no_pick: 'No matching lecture found',
+    sched_next_fmt: '{at} · in {left}',
+    logs_empty: 'No execution logs yet.',
+    account_verified: 'ID last 4 verified',
+    account_unverified: 'ID last 4 not verified',
+    account_logged_in_fmt: 'Logged in: {name} ({id}, {role}) · {verified}',
+    account_password_saved: 'Password saved locally (auto-login after restart)',
+    account_saved_fmt: 'Saved account: {name}',
+    account_saved_password_hint: ' (password saved, click login)',
+    btn_logout: 'Log out',
+    lectures_code_fmt: 'Code {code}',
+    schedule_copy_title: '[AU General Lecture Schedule]',
+    status_unknown: 'Unknown status',
+
     st_Y: 'Open',
     st_F: 'Full',
     st_N1: 'Upcoming',
@@ -329,8 +465,39 @@ function t(key, fallback = '') {
   return langMap[key] ?? I18N.zh[key] ?? fallback;
 }
 
+/**
+ * 取得帶參數的文案模板。
+ *
+ * 模板一律以 `{name}` 佔位，並由各語言提供完整句子，
+ * 嚴禁在程式碼中以中文標點或特定漢字拆字串，否則英文介面會缺字或破版。
+ *
+ * @param {string} key I18N 鍵
+ * @param {Record<string, unknown>} [vars] 佔位參數
+ * @returns {string}
+ */
+function tf(key, vars = {}) {
+  let text = t(key);
+  for (const [name, value] of Object.entries(vars)) {
+    text = text.split(`{${name}}`).join(String(value));
+  }
+  return text;
+}
+
 function getStatusLabel(code) {
   return t('st_' + code, STATUS_LABEL[code] || code);
+}
+
+/**
+ * 畢業門檻文案內的數字一律取自共用契約，避免改契約後畫面仍顯示舊門檻。
+ * `grad_desc` 含 `<b>` 標籤，因此以 innerHTML 寫入；其餘僅更新文字。
+ */
+function applyThresholdCopy() {
+  const total = GRADUATION_THRESHOLDS.total;
+  const per = GRADUATION_THRESHOLDS.health;
+  const desc = document.querySelector('[data-i18n="grad_desc"]');
+  if (desc) desc.innerHTML = tf('grad_desc', { total, per });
+  const sub = document.querySelector('[data-i18n="grad_threshold_sub"]');
+  if (sub) sub.textContent = tf('grad_threshold_sub', { total });
 }
 
 function setAiKeyPlaceholder(ready) {
@@ -338,14 +505,29 @@ function setAiKeyPlaceholder(ready) {
   if (input) input.placeholder = t(ready ? 'ai_key_placeholder_saved' : 'ai_key_placeholder_empty');
 }
 
-const LITERACIES = [
-  { id: 'health', key: 'chk4', label: '健康力', en: 'Health', min: 2 },
-  { id: 'care', key: 'chk5', label: '關懷力', en: 'Care', min: 2 },
-  { id: 'innovation', key: 'chk6', label: '創新力', en: 'Innovation', min: 2 },
-  { id: 'excellence', key: 'chk7', label: '卓越力', en: 'Excellence', min: 2 }
-];
+/** 以目前語言取得星期簡稱（0 代表週日）；英文介面不可出現「週」字。 */
+const dayName = (index) => t(`day_${((Number(index) % 7) + 7) % 7}`);
 
-const DAY_SHORT = ['日', '一', '二', '三', '四', '五', '六'];
+/** 取事件的星期文字；優先由 `startAt` 換算，避免直接顯示伺服器回傳的中文星期。 */
+const weekdayText = (event) => {
+  const ts = Number(event?.startAt);
+  if (!Number.isFinite(ts) || ts <= 0) return String(event?.weekdayLabel || '');
+  return dayName(new Date(ts).getDay());
+};
+
+/** 倒數單位：英文介面使用緊湊單位，避免中文單位洩漏到英文畫面。 */
+const COUNTDOWN_UNITS = {
+  zh: { day: ' 天', hour: ' 小時', minute: ' 分' },
+  en: { day: 'd', hour: 'h', minute: 'm' }
+};
+
+/** 依目前語言格式化倒數文字。 */
+function countdownText(ts) {
+  return countdown(ts, Date.now(), COUNTDOWN_UNITS[S.lang] || COUNTDOWN_UNITS.zh);
+}
+
+/** 目前語言的時間格式區域。 */
+const currentLocale = () => (S.lang === 'en' ? 'en-GB' : 'zh-TW');
 
 const S = {
   snap: null,
@@ -361,6 +543,7 @@ const S = {
   busy: false,
   lastRegistrations: null,
   agent: null,
+  recommendedPicks: [],
   showFull: false,
   calEvents: null,
   calYear: null,
@@ -370,7 +553,7 @@ const S = {
 };
 
 /* DOM 簽名快取：輪詢時若畫面內容未變動，即跳過重建以避免點擊事件被中斷 */
-const signatures = { lectures: '', targets: '', calendar: '' };
+const signatures = { lectures: '', targets: '', calendar: '', schedule: '' };
 
 function unchanged(key, sig, container) {
   if (signatures[key] === sig && container.children.length) return true;
@@ -417,6 +600,7 @@ function applyLanguage(lang) {
   });
 
   setAiKeyPlaceholder(Boolean(S.snap?.ai?.ready));
+  applyThresholdCopy();
 
   Object.keys(signatures).forEach((key) => {
     signatures[key] = '';
@@ -427,15 +611,6 @@ function applyLanguage(lang) {
 }
 
 /* ------------------------------ 工具函式 ------------------------------ */
-
-const esc = (value) =>
-  String(value ?? '').replace(/[&<>"']/g, (ch) => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;'
-  })[ch]);
 
 const cleanHtml = (value) =>
   String(value ?? '')
@@ -457,18 +632,7 @@ function formatAppNum(value, row) {
   return '-';
 }
 
-const hhmmss = (ts) => new Date(ts).toLocaleTimeString('zh-TW', { hour12: false });
-
-function countdown(ts) {
-  const diff = ts - Date.now();
-  if (diff <= 0) return '';
-  const d = Math.floor(diff / 86_400_000);
-  const h = Math.floor((diff % 86_400_000) / 3_600_000);
-  const m = Math.floor((diff % 3_600_000) / 60_000);
-  if (d) return `${d} 天 ${h} 小時`;
-  if (h) return `${h} 小時 ${m} 分`;
-  return `${Math.max(1, m)} 分`;
-}
+const hhmmss = (ts) => new Date(ts).toLocaleTimeString(currentLocale(), { hour12: false });
 
 const pad2 = (n) => String(n).padStart(2, '0');
 
@@ -476,15 +640,30 @@ function dateKey(date) {
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
 }
 
+/** 依目前語言格式化日期時間；未設定或非法時間一律顯示對應語言的「未設定」。 */
 function fmtStamp(ts) {
-  if (!ts) return '（未設定）';
-  const d = new Date(ts);
-  return `${d.getMonth() + 1}/${d.getDate()}（週${DAY_SHORT[d.getDay()]}） ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const time = Number(ts);
+  if (!ts || !Number.isFinite(time)) return t('fmt_unset');
+  const d = new Date(time);
+  return tf('fmt_stamp', {
+    m: d.getMonth() + 1,
+    d: d.getDate(),
+    w: dayName(d.getDay()),
+    hh: pad2(d.getHours()),
+    mm: pad2(d.getMinutes())
+  });
 }
 
 function shorten(text, max = 8) {
   const str = String(text || '');
   return str.length > max ? str.slice(0, max) + '…' : str;
+}
+
+/** 排程下次啟動時間；時間與倒數都由前端依目前語言組裝，不直接顯示伺服器中文標籤。 */
+function nextScheduleText(ts) {
+  const at = fmtStamp(ts);
+  const left = countdownText(ts);
+  return left ? tf('sched_next_fmt', { at, left }) : at;
 }
 
 function getLectureLiteracies(row) {
@@ -495,6 +674,19 @@ function getLectureLiteracies(row) {
   if (isChecked(row?.chk6) || isChecked(row?.chk6_flg)) list.push('創新力');
   if (isChecked(row?.chk7) || isChecked(row?.chk7_flg)) list.push('卓越力');
   return list;
+}
+
+/** 素養中文標籤轉目前語言；用於純文字課表、日曆標題等不走 badge 的位置。 */
+const LITERACY_I18N = {
+  健康力: 'lit_health',
+  關懷力: 'lit_care',
+  創新力: 'lit_innovation',
+  卓越力: 'lit_excellence'
+};
+
+function literacyText(label) {
+  const key = LITERACY_I18N[String(label ?? '')];
+  return key ? t(key) : String(label ?? '');
 }
 
 function renderLiteracyBadges(literacies) {
@@ -515,15 +707,32 @@ function renderLiteracyBadges(literacies) {
     .join('')}</div>`;
 }
 
+/** 目標狀態文字：依引擎回傳的 kind 轉換為目前語言，不直接顯示中文 statusText。 */
+function targetStatusText(target) {
+  if (target.kind === 'done') return t('btn_registered');
+  if (target.kind === 'dead') return t('st_N2');
+  if (target.kind === 'manual') return target.canapp === 'C' ? t('st_C') : t('st_D');
+  if (target.kind === 'ok') return t('st_Y');
+  if (target.kind === 'warn') return t('st_F');
+  if (target.kind === 'muted') return t('st_N1');
+  return t('status_unknown');
+}
+
+/** 以目前語言描述排程項目；所有標點與單位都走 I18N 模板。 */
 function describeScheduleEntry(entry) {
-  const prefix = entry.label ? `${entry.label}｜` : '';
-  if (entry.mode === 'open') return `${prefix}開放前 ${entry.leadSec ?? 15} 秒自動啟動`;
+  const prefix = entry.label ? `${entry.label}${t('sched_label_sep')}` : '';
+  if (entry.mode === 'open') return `${prefix}${tf('sched_desc_open', { n: entry.leadSec ?? 15 })}`;
   if (entry.mode === 'at') {
-    return `${prefix}${fmtStamp(entry.startAt)} 自動啟動${entry.stopAt ? `，${fmtStamp(entry.stopAt)} 停止` : ''}`;
+    const at = fmtStamp(entry.startAt);
+    return entry.stopAt
+      ? `${prefix}${tf('sched_desc_at_stop', { at, stop: fmtStamp(entry.stopAt) })}`
+      : `${prefix}${tf('sched_desc_at', { at })}`;
   }
   const days = Array.isArray(entry.days) ? entry.days : [];
-  const label = days.length === 7 ? '每天' : days.length ? days.map((d) => `週${DAY_SHORT[d]}`).join('、') : '未選星期';
-  return `${prefix}${label} ${entry.startTime || '--:--'}–${entry.stopTime || '--:--'}`;
+  let label = t('no_weekday');
+  if (days.length === 7) label = t('every_day');
+  else if (days.length) label = days.map((d) => tf('day_fmt', { d: dayName(d) })).join(t('list_sep'));
+  return `${prefix}${tf('sched_desc_weekly', { days: label, start: entry.startTime || '--:--', end: entry.stopTime || '--:--' })}`;
 }
 
 function toast(message, kind = '') {
@@ -536,122 +745,49 @@ function toast(message, kind = '') {
   setTimeout(() => el.remove(), 5000);
 }
 
-/* ------------------------------ 創意進階功能：時間衝突與素養推薦 ------------------------------ */
+/* ------------------------------ 創意進階功能：時間衝突與素養推薦 ------------------------------
+ * 日期解析、時間區間、衝堂判定與推薦路線皆為 ./domain/core.mjs 的純函式，
+ * 本檔僅負責把畫面狀態組裝成參數並輸出結果。
+ */
 
-function parseYmd(value) {
-  const text = String(value || '');
-  const full = /(\d{3,4})[\/.\-](\d{1,2})[\/.\-](\d{1,2})/.exec(text);
-  if (full) {
-    let year = Number(full[1]);
-    if (year < 1900) year += 1911;
-    const date = new Date(year, Number(full[2]) - 1, Number(full[3]));
-    return Number.isNaN(date.getTime()) ? null : date;
-  }
-  const short = /(\d{1,2})[\/.\-](\d{1,2})/.exec(text);
-  if (short) {
-    const month = Number(short[1]);
-    const day = Number(short[2]);
-    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
-      const date = new Date(new Date().getFullYear(), month - 1, day);
-      return Number.isNaN(date.getTime()) ? null : date;
-    }
-  }
-  return null;
+/** 以目前語言取得素養名稱。 */
+const literacyLabel = (deficiency) => t(`lit_${deficiency.id}`, deficiency.name);
+
+/** 組裝畢業門檻計算所需的輸入，資料來源一律是伺服器快照與共用契約。 */
+function graduationStats(snap) {
+  return computeGraduationStats({
+    events: selectCalendarSource(S.calEvents, snap?.calendar),
+    history: snap?.graduation?.history,
+    thresholds: snap?.graduation?.threshold || GRADUATION_THRESHOLDS
+  });
 }
 
-function parseHm(value) {
-  const match = /(\d{1,2})\s*[:：]\s*(\d{2})/.exec(String(value || ''));
-  if (!match) return '';
-  const hour = Math.min(23, Math.max(0, Number(match[1])));
-  return `${pad2(hour)}:${match[2]}`;
+/** 目前有效的已報名行程（空陣列代表確實沒有行程，不再回退舊快照）。 */
+function currentCalendar(snap = S.snap) {
+  return selectCalendarSource(S.calEvents, snap?.calendar);
 }
 
-function getLectureTimeRange(row) {
-  const date = parseYmd(row?.rescsd) || parseYmd(row?.resdat);
-  if (!date) return null;
-  const start = parseHm(row?.stime) || parseHm(row?.resdat);
-  const end = parseHm(row?.etime);
-  const [sh, sm] = start ? start.split(':').map(Number) : [9, 0];
-  const [eh, em] = end ? end.split(':').map(Number) : [sh + 2, sm];
-  const startAt = new Date(date.getFullYear(), date.getMonth(), date.getDate(), sh, sm).getTime();
-  const endAt = new Date(date.getFullYear(), date.getMonth(), date.getDate(), eh, em).getTime();
-  return { startAt, endAt };
+/** 行程指紋：供講座清單判斷衝堂標記是否需要重建（不依賴陣列物件參考）。 */
+function calendarSignature(events) {
+  return (Array.isArray(events) ? events : []).map((event) => [
+    event.eid01,
+    event.title,
+    event.timeText,
+    event.startAt,
+    event.endAt
+  ]);
 }
 
-function checkScheduleConflict(row, events) {
-  const range = getLectureTimeRange(row);
-  if (!range) return null;
-  const list = Array.isArray(events) ? events : [];
-  for (const ev of list) {
-    if (String(ev.eid01) === String(row.eid01)) continue;
-    if (!ev.startAt) continue;
-    const evEnd = ev.endAt || (ev.startAt + 7200000);
-    if (Math.max(range.startAt, ev.startAt) < Math.min(range.endAt, evEnd)) {
-      return { conflict: true, withTitle: ev.title || '已報名講座', timeText: ev.timeText };
-    }
-  }
-  return null;
-}
-
-/* 匯出標準 iCalendar (.ics) 行事曆檔案，可直接同步 Apple Calendar / Google 日曆 */
+/* 匯出標準 iCalendar (.ics) 行事曆檔案，可直接同步 Apple Calendar / Google 日曆。
+ * 內容一律由 core.buildIcs 產生（決定性 UID、RFC 5545 折行），與伺服器端 /api/calendar.ics 同源。 */
 function exportCalendarICS() {
-  const events = Array.isArray(S.calEvents) && S.calEvents.length ? S.calEvents : S.snap?.calendar || [];
+  const events = currentCalendar();
   if (!events.length) {
     return toast('目前尚無已報名講座，報名後即可匯出行事曆', 'err');
   }
 
-  // 優先觸發伺服器標準 RFC 5545 iCal 端點下載
-  try {
-    const a = document.createElement('a');
-    a.href = '/api/calendar.ics';
-    a.download = `亞洲大學通識講座行程_${dateKey(new Date())}.ics`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    toast('已匯出行事曆檔（.ics），可直接開啟同步至 Apple 日曆或 Google 日曆！', 'ok');
-    return;
-  } catch {
-    /* 若背景下載失敗則降級為本地產生 */
-  }
-
-  const formatIcsDate = (date) => {
-    return date.toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
-  };
-
-  const lines = [
-    'BEGIN:VCALENDAR',
-    'VERSION:2.0',
-    'PRODID:-//Asia University//Lecture Grabber//ZH-TW',
-    'CALSCALE:GREGORIAN',
-    'METHOD:PUBLISH',
-    'X-WR-CALNAME:亞洲大學通識講座',
-    'X-WR-TIMEZONE:Asia/Taipei'
-  ];
-
-  for (const ev of events) {
-    const start = ev.startAt ? new Date(ev.startAt) : new Date();
-    const end = ev.endAt ? new Date(ev.endAt) : new Date(start.getTime() + 7200000);
-    const lits = (ev.literacies || []).join('、') || '一般';
-    const summary = `${ev.title} [${lits}]`;
-    const desc = `講者：${ev.speaker || '校方講師'}\n地點：${ev.place || '亞大校園'}\n基本素養：${lits}\n課程代號：${ev.eid01 || ''}`;
-
-    lines.push(
-      'BEGIN:VEVENT',
-      `UID:au-lecture-${ev.eid01 || Math.random().toString(36).slice(2)}@asia.edu.tw`,
-      `DTSTAMP:${formatIcsDate(new Date())}`,
-      `DTSTART:${formatIcsDate(start)}`,
-      `DTEND:${formatIcsDate(end)}`,
-      `SUMMARY:${summary}`,
-      `LOCATION:${ev.place || '亞洲大學'}`,
-      `DESCRIPTION:${desc.replace(/\n/g, '\\n')}`,
-      'STATUS:CONFIRMED',
-      'END:VEVENT'
-    );
-  }
-
-  lines.push('END:VCALENDAR');
-
-  const blob = new Blob([lines.join('\r\n')], { type: 'text/calendar;charset=utf-8' });
+  const ics = buildIcs(events);
+  const blob = new Blob([ics], { type: 'text/calendar;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -685,17 +821,18 @@ async function copyCalendarIcsUrl() {
 
 /* 複製純文字行程表 */
 async function copyScheduleText() {
-  const events = Array.isArray(S.calEvents) && S.calEvents.length ? S.calEvents : S.snap?.calendar || [];
+  const events = currentCalendar();
   if (!events.length) {
     return toast('目前尚無已報名講座可供複製', 'err');
   }
-  const lines = ['【亞洲大學通識講座行程表】'];
-  events
+  const lines = [t('schedule_copy_title')];
+  // 以複本排序，避免就地改動 S.calEvents 造成月曆與輪詢狀態被汙染。
+  [...events]
     .sort((a, b) => a.startAt - b.startAt)
     .forEach((ev, idx) => {
-      const lits = (ev.literacies || []).join('、');
+      const lits = (ev.literacies || []).map(literacyText).join(t('list_sep'));
       const litStr = lits ? ` [${lits}]` : '';
-      lines.push(`${idx + 1}. ${ev.dateLabel}（${ev.weekdayLabel}）${ev.timeText}｜${ev.title}${litStr}｜${ev.place || ''}`);
+      lines.push(`${idx + 1}. ${ev.dateLabel}（${weekdayText(ev)}）${ev.timeText}｜${ev.title}${litStr}｜${ev.place || ''}`);
     });
   const text = lines.join('\n');
   try {
@@ -708,7 +845,7 @@ async function copyScheduleText() {
 
 /* 智慧分析缺少素養並推薦最優選課路線 */
 function recommendOptimalLectures() {
-  const stats = computeGraduationStats(S.snap);
+  const stats = graduationStats(S.snap);
   if (stats.isAllMet) {
     return toast('恭喜！你的四大基本素養與總累積場次已全部達標！', 'ok');
   }
@@ -718,83 +855,34 @@ function recommendOptimalLectures() {
   const listEl = $('#gradRecommendList');
   if (!panel || !descEl || !listEl) return;
 
-  const defMap = new Map();
-  for (const def of stats.deficiencies) {
-    defMap.set(def.name, def.need);
-  }
-
-  const registeredEids = new Set(
-    (S.snap?.calendar || []).map((e) => String(e.eid01))
-  );
-
-  const candidates = S.lectures.filter((row) => {
-    if (registeredEids.has(String(row.eid01))) return false;
-    if (Number(row.cnt_10 || 0) > 0) return false;
-    if (row.canapp === 'N2' || row.canapp === 'C' || row.canapp === 'D') return false;
-    const lits = getLectureLiteracies(row);
-    const hasNeeded = lits.some((l) => defMap.has(l));
-    if (!hasNeeded && stats.totalCompleted >= 8) return false;
-    return true;
+  // 推薦路線為純函式：只吃統計結果、候選清單與既有行程，不直接改動全域狀態。
+  const plan = pickOptimalPlan({
+    stats,
+    candidates: S.lectures,
+    calendar: currentCalendar(),
+    filter: (row) => row.canapp !== 'N2' && row.canapp !== 'C' && row.canapp !== 'D'
   });
-
-  const picks = [];
-  const currentDef = new Map(defMap);
-  let neededTotal = Math.max(0, 8 - stats.totalCompleted);
-
-  const sorted = [...candidates].sort((a, b) => {
-    const litsA = getLectureLiteracies(a).filter((l) => currentDef.get(l) > 0).length;
-    const litsB = getLectureLiteracies(b).filter((l) => currentDef.get(l) > 0).length;
-    if (litsB !== litsA) return litsB - litsA;
-    return (a.canapp === 'Y' ? 0 : 1) - (b.canapp === 'Y' ? 0 : 1);
-  });
-
-  for (const row of sorted) {
-    const lits = getLectureLiteracies(row);
-    const helpsWith = lits.filter((l) => (currentDef.get(l) || 0) > 0);
-    if (!helpsWith.length && neededTotal <= 0) continue;
-
-    const pickEvents = picks.map((p) => {
-      const tr = getLectureTimeRange(p);
-      return {
-        ...p,
-        eid01: String(p.eid01 || ''),
-        title: p.rescnm || '',
-        startAt: tr?.startAt || 0,
-        endAt: tr?.endAt || 0,
-        timeText: cleanHtml(p.resdat)
-      };
-    });
-    const conflict = checkScheduleConflict(row, [...(S.snap?.calendar || []), ...pickEvents]);
-    if (conflict) continue;
-
-    picks.push(row);
-    helpsWith.forEach((l) => {
-      currentDef.set(l, Math.max(0, currentDef.get(l) - 1));
-    });
-    if (neededTotal > 0) neededTotal -= 1;
-
-    const allDefsFilled = [...currentDef.values()].every((v) => v === 0);
-    if (allDefsFilled && neededTotal <= 0) break;
-  }
-
+  const picks = plan.picks;
   S.recommendedPicks = picks;
 
   if (!picks.length) {
-    descEl.textContent = '目前開放的講座中，暫時沒有能補齊你缺少素養的場次，建議稍後再查看新開放講座。';
-    listEl.innerHTML = '<p class="hint">暫無符合推薦條件的講座。</p>';
+    descEl.textContent = t('rec_none');
+    listEl.innerHTML = `<p class="hint">${esc(t('rec_empty_list'))}</p>`;
     $('#btnApplyRecommend').disabled = true;
   } else {
-    const neededSummary = stats.deficiencies.map((d) => `${d.name}缺${d.need}次`).join('、');
-    descEl.textContent = `針對你目前的缺額（${neededSummary}），系統已精選出以下 ${picks.length} 場最速畢業選課路線：`;
+    const neededSummary = stats.deficiencies
+      .map((deficiency) => tf('rec_deficiency_fmt', { lit: literacyLabel(deficiency), n: deficiency.need }))
+      .join(t('list_sep'));
+    descEl.textContent = tf('rec_summary', { list: neededSummary, n: picks.length });
     listEl.innerHTML = picks
       .map((row) => {
         const lits = getLectureLiteracies(row);
         const when = cleanHtml(row.resdat);
-        const canapp = row.canapp === 'Y' ? '可報名' : '已額滿（候補搶票）';
+        const canapp = row.canapp === 'Y' ? t('st_Y') : t('rec_waitlist');
         return `
           <div class="rec-item">
             <div class="rec-item-title">${esc(row.rescnm)}</div>
-            <div class="rec-item-sub">代號 ${esc(row.reseid || row.eid01)} · ${esc(when)} · ${renderLiteracyBadges(lits)} <span class="tag">${canapp}</span></div>
+            <div class="rec-item-sub">${esc(row.reseid || row.eid01)} · ${esc(when)} · ${renderLiteracyBadges(lits)} <span class="tag">${esc(canapp)}</span></div>
           </div>`;
       })
       .join('');
@@ -831,34 +919,34 @@ function renderTelemetry(snap) {
   if (dot && state && sub) {
     if (isRunning) {
       dot.className = 'telem-dot active';
-      state.textContent = '毫秒監控中';
-      sub.textContent = '持續輪詢搶票中';
+      state.textContent = t('telem_state_live');
+      sub.textContent = t('telem_sub_live');
     } else {
       dot.className = 'telem-dot';
-      state.textContent = '待機中';
-      sub.textContent = '等待啟動搶課';
+      state.textContent = t('telem_state_idle');
+      sub.textContent = t('telem_sub_idle');
     }
   }
 
   if (interval) {
     const sec = (Number(engine.settings?.intervalMs || 2500) / 1000).toFixed(1);
-    interval.textContent = `${sec}s / 次`;
+    interval.textContent = tf('telem_interval_fmt', { s: sec });
   }
 
   const list = engine.targets || [];
-  if (targets) targets.textContent = `${list.length} 場目標`;
-  const finished = list.filter((t) => t.status === 'registered').length;
-  if (done) done.textContent = `已成功搶到 ${finished} 場`;
+  if (targets) targets.textContent = tf('telem_targets_fmt', { n: list.length });
+  const finished = list.filter((item) => item.status === 'registered').length;
+  if (done) done.textContent = tf('telem_done_fmt', { n: finished });
 
-  const waitingTargets = list.filter((t) => t.openAt && t.openAt > Date.now());
+  const waitingTargets = list.filter((item) => item.openAt && item.openAt > Date.now());
   if (waitingTargets.length && countdownEl) {
     waitingTargets.sort((a, b) => a.openAt - b.openAt);
     const nearest = waitingTargets[0];
-    countdownEl.textContent = countdown(nearest.openAt) || '即將開放';
+    countdownEl.textContent = countdownText(nearest.openAt) || t('telem_soon');
     if (nearestTarget) nearestTarget.textContent = shorten(nearest.rescnm || nearest.eid01, 10);
   } else if (countdownEl) {
     countdownEl.textContent = '—';
-    if (nearestTarget) nearestTarget.textContent = '無待開放目標';
+    if (nearestTarget) nearestTarget.textContent = t('telem_no_open_target');
   }
 }
 
@@ -966,7 +1054,7 @@ function renderHeader(snap) {
     pillEngine.className = 'pill';
   }
 
-  const hasActiveTarget = (engine.targets || []).some((t) => !['registered', 'closed', 'manual', 'error'].includes(t.status));
+  const hasActiveTarget = (engine.targets || []).some((target) => !['registered', 'closed', 'manual', 'error'].includes(target.status));
   const canStart = Boolean(session.loggedIn && hasActiveTarget && !engine.running);
   $('#btnStart').disabled = !canStart;
   $('#btnStop').disabled = !engine.running;
@@ -975,8 +1063,8 @@ function renderHeader(snap) {
 
   const schedule = snap.schedule || {};
   const pillSchedule = $('#pillSchedule');
-  if (schedule.nextStartAt && schedule.nextStartLabel) {
-    pillSchedule.textContent = (S.lang === 'en' ? 'Sched: ' : '排程：') + String(schedule.nextStartLabel).split('・')[0];
+  if (schedule.nextStartAt) {
+    pillSchedule.textContent = t('sched_prefix') + nextScheduleText(schedule.nextStartAt);
     pillSchedule.className = 'pill sched';
   } else if (schedule.driverId) {
     pillSchedule.textContent = t('pill_sched_running', '排程執行中');
@@ -990,79 +1078,13 @@ function renderHeader(snap) {
   }
 }
 
-/* ------------------------------ 四大素養畢業門檻計算 ------------------------------ */
-
-function computeGraduationStats(snap) {
-  const events = Array.isArray(S.calEvents) ? S.calEvents : snap?.calendar || [];
-  const history = snap?.graduation?.history || { health: 0, care: 0, innovation: 0, excellence: 0 };
-
-  const current = {
-    health: 0,
-    care: 0,
-    innovation: 0,
-    excellence: 0,
-    total: 0
-  };
-
-  // 累計本學期已完成報名場次
-  for (const ev of events) {
-    const lits = ev.literacies || getLectureLiteracies(ev);
-    if (lits.includes('健康力')) current.health += 1;
-    if (lits.includes('關懷力')) current.care += 1;
-    if (lits.includes('創新力')) current.innovation += 1;
-    if (lits.includes('卓越力')) current.excellence += 1;
-    current.total += 1;
-  }
-
-  const totals = {
-    health: (Number(history.health) || 0) + current.health,
-    care: (Number(history.care) || 0) + current.care,
-    innovation: (Number(history.innovation) || 0) + current.innovation,
-    excellence: (Number(history.excellence) || 0) + current.excellence
-  };
-
-  const historyTotal = (history.total !== undefined && Number(history.total) > 0)
-    ? Number(history.total)
-    : (Number(history.health) || 0) +
-      (Number(history.care) || 0) +
-      (Number(history.innovation) || 0) +
-      (Number(history.excellence) || 0);
-
-  // 總場次：歷年補登總場次 + 當期已報名場次（單場多素養各指標分別累計，但總場次不灌水）
-  const totalCompleted = historyTotal + current.total;
-
-  // 門檻以伺服器回傳的共用契約為準，避免網頁成為第三份硬編碼。
-  const threshold = snap.graduation?.threshold || {
-    total: 8,
-    health: 2,
-    care: 2,
-    innovation: 2,
-    excellence: 2
-  };
-
-  const deficiencies = [];
-  if (totals.health < threshold.health) deficiencies.push({ id: 'health', name: '健康力', need: threshold.health - totals.health });
-  if (totals.care < threshold.care) deficiencies.push({ id: 'care', name: '關懷力', need: threshold.care - totals.care });
-  if (totals.innovation < threshold.innovation) deficiencies.push({ id: 'innovation', name: '創新力', need: threshold.innovation - totals.innovation });
-  if (totals.excellence < threshold.excellence) deficiencies.push({ id: 'excellence', name: '卓越力', need: threshold.excellence - totals.excellence });
-
-  const isTotalMet = totalCompleted >= threshold.total;
-  const isAllMet = isTotalMet && deficiencies.length === 0;
-
-  return {
-    current,
-    history,
-    totals,
-    threshold,
-    totalCompleted,
-    deficiencies,
-    isTotalMet,
-    isAllMet
-  };
-}
+/* ------------------------------ 四大素養畢業門檻計算 ------------------------------
+ * 計算本身在 ./domain/core.mjs（與 Flutter、Node 共用同一份契約），
+ * 本檔只負責把結果渲染成 DOM。
+ */
 
 function renderGraduation(snap) {
-  const stats = computeGraduationStats(snap);
+  const stats = graduationStats(snap);
 
   // 總場次
   $('#gradTotalCount').textContent = String(stats.totalCompleted);
@@ -1072,10 +1094,10 @@ function renderGraduation(snap) {
   const totalCard = totalBadge.closest('.grad-metric');
   if (totalCard) totalCard.classList.toggle('is-met', stats.isTotalMet);
   if (stats.isTotalMet) {
-    totalBadge.textContent = t('grad_met_total', '已達標 (≥{n})').replace('{n}', stats.threshold.total);
+    totalBadge.textContent = tf('grad_met_total', { n: stats.threshold.total });
     totalBadge.className = 'metric-state ok';
   } else {
-    totalBadge.textContent = t('grad_need_lectures', '尚缺 {n} 場').replace('{n}', stats.threshold.total - stats.totalCompleted);
+    totalBadge.textContent = tf('grad_need_lectures', { n: stats.threshold.total - stats.totalCompleted });
     totalBadge.className = 'metric-state';
   }
 
@@ -1091,7 +1113,7 @@ function renderGraduation(snap) {
       badge.textContent = t('grad_met', '已達標');
       badge.className = 'metric-state ok';
     } else {
-      badge.textContent = t('grad_need_times', '尚缺 {n} 次').replace('{n}', min - val);
+      badge.textContent = tf('grad_need_times', { n: min - val });
       badge.className = 'metric-state';
     }
   };
@@ -1107,9 +1129,12 @@ function renderGraduation(snap) {
     overallBadge.textContent = t('grad_fulfilled', '通識講座畢業門檻：已達成');
     overallBadge.className = 'grad-status-badge ok';
   } else {
-    const missingItems = stats.deficiencies.map((d) => `${t('lit_' + d.id, d.name)}${S.lang === 'en' ? ' missing ' : '缺'}${d.need}`).join('、');
-    const msg = stats.isTotalMet ? (S.lang === 'en' ? `Total met, but: ${missingItems}` : `總數達標，但${missingItems}`) : (S.lang === 'en' ? `Incomplete (${missingItems || 'insufficient total'})` : `未達標（${missingItems || '總場次不足'}）`);
-    overallBadge.textContent = msg;
+    const missingItems = stats.deficiencies
+      .map((deficiency) => tf('rec_deficiency_fmt', { lit: literacyLabel(deficiency), n: deficiency.need }))
+      .join(t('list_sep'));
+    overallBadge.textContent = stats.isTotalMet
+      ? tf('grad_partial_fmt', { list: missingItems })
+      : tf('grad_incomplete_fmt', { list: missingItems || t('grad_total_short') });
     overallBadge.className = 'grad-status-badge pending';
   }
 
@@ -1137,24 +1162,30 @@ function renderAccount(snap) {
   const account = snap.account || {};
   const parts = [];
   if (session.loggedIn) {
-    const verified = session.identityVerified ? '身分末四碼已驗證' : '尚未驗證身分末四碼';
-    parts.push(`已登入：${esc(session.emp_nm || '-') }（${esc(session.emp_id || '')}，${esc(session.emp_rl || '-')}） · ${verified}`);
+    const verified = t(session.identityVerified ? 'account_verified' : 'account_unverified');
+    parts.push(tf('account_logged_in_fmt', {
+      name: esc(session.emp_nm || '-'),
+      id: esc(session.emp_id || ''),
+      role: esc(session.emp_rl || '-'),
+      verified
+    }));
     if (account.saved) {
-      parts.push('本機已記住密碼（伺服器重啟將自動登入）');
+      parts.push(t('account_password_saved'));
     }
   } else if (account.username) {
-    parts.push(`已記住帳號：${esc(account.username)}${account.saved ? '（已記住密碼，可直接點擊登入）' : ''}`);
+    const savedName = tf('account_saved_fmt', { name: esc(account.username) });
+    parts.push(`${savedName}${account.saved ? t('account_saved_password_hint') : ''}`);
   }
   const infoEl = $('#accountInfo');
   if (infoEl) {
-    const logoutBtn = session.loggedIn ? ' · <button class="btn ghost sm" type="button" data-action="logout" style="margin-left: 6px;">登出</button>' : '';
+    const logoutBtn = session.loggedIn ? ` · <button class="btn ghost sm" type="button" data-action="logout" style="margin-left: 6px;">${t('btn_logout')}</button>` : '';
     infoEl.innerHTML = (parts.join('<br>') || '') + logoutBtn;
   }
 
   const loginForm = $('#loginForm');
   if (loginForm && document.activeElement !== loginForm.password && !loginForm.password.value) {
     if (account.saved && loginForm.username.value.trim() === account.username) {
-      loginForm.password.placeholder = '●●●●●●●●（已儲存，留空＝使用記住密碼）';
+      loginForm.password.placeholder = t('password_saved_placeholder');
       loginForm.password.removeAttribute('required');
     } else {
       loginForm.password.placeholder = '';
@@ -1170,11 +1201,11 @@ function renderSchedule(snap) {
   const hint = $('#scheduleHint');
   const next = $('#scheduleNext');
 
-  if (schedule.nextStartAt && schedule.nextStartLabel) {
-    next.textContent = schedule.nextStartLabel;
+  if (schedule.nextStartAt) {
+    next.textContent = nextScheduleText(schedule.nextStartAt);
     next.className = 'tag live';
   } else {
-    next.textContent = schedule.enabled === false ? '已關閉' : '無排程';
+    next.textContent = schedule.enabled === false ? t('sched_closed') : t('sched_none');
     next.className = 'tag';
   }
 
@@ -1182,17 +1213,41 @@ function renderSchedule(snap) {
   if (document.activeElement !== enabledEl) enabledEl.checked = schedule.enabled !== false;
 
   if (!entries.length) {
+    signatures.schedule = '';
     list.innerHTML = '';
     hint.style.display = '';
     return;
   }
   hint.style.display = 'none';
 
+  const sig = JSON.stringify([
+    S.lang,
+    schedule.enabled,
+    schedule.driverId,
+    schedule.nextStartAt,
+    entries.map((entry) => [
+      entry.id,
+      entry.mode,
+      entry.label,
+      entry.leadSec,
+      entry.startAt,
+      entry.stopAt,
+      entry.days,
+      entry.startTime,
+      entry.stopTime,
+      entry.enabled,
+      entry.lastStartAt
+    ])
+  ]);
+  if (unchanged('schedule', sig, list)) return;
+
   list.innerHTML = entries
     .map((entry) => {
       const driving = entry.id === schedule.driverId;
       const cls = ['sched-item', entry.enabled ? '' : 'off', driving ? 'active' : ''].filter(Boolean).join(' ');
-      const sub = entry.lastStartAt ? `<div class="cell-sub">上次啟動 ${hhmmss(entry.lastStartAt)}</div>` : '';
+      const sub = entry.lastStartAt
+        ? `<div class="cell-sub">${esc(tf('sched_last_start', { time: hhmmss(entry.lastStartAt) }))}</div>`
+        : '';
       return `
         <div class="${cls}">
           <div class="sched-text">
@@ -1200,8 +1255,8 @@ function renderSchedule(snap) {
             ${sub}
           </div>
           <div class="sched-actions">
-            <button class="btn sm ghost" data-action="schedule-toggle" data-id="${esc(entry.id)}">${entry.enabled ? '停用' : '啟用'}</button>
-            <button class="btn sm ghost icon" data-action="schedule-remove" data-id="${esc(entry.id)}" aria-label="刪除排程"><svg viewBox="0 0 16 16" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 3l10 10M13 3L3 13"/></svg></button>
+            <button class="btn sm ghost" data-action="schedule-toggle" data-id="${esc(entry.id)}">${entry.enabled ? t('sched_toggle_off') : t('sched_toggle_on')}</button>
+            <button class="btn sm ghost icon" data-action="schedule-remove" data-id="${esc(entry.id)}" aria-label="${esc(t('sched_remove'))}"><svg viewBox="0 0 16 16" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 3l10 10M13 3L3 13"/></svg></button>
           </div>
         </div>`;
     })
@@ -1209,7 +1264,7 @@ function renderSchedule(snap) {
 }
 
 function renderCalendar(snap) {
-  const events = Array.isArray(S.calEvents) ? S.calEvents : snap.calendar || [];
+  const events = currentCalendar(snap);
   const grid = $('#calGrid');
   const hint = $('#calendarHint');
   const upcoming = $('#calUpcoming');
@@ -1236,12 +1291,28 @@ function renderCalendar(snap) {
     S.lang,
     S.calYear,
     S.calMonth,
-    events.map((e) => [e.eid01, e.dateText, e.timeText, e.hasConflict])
+    events.map((e) => [
+      e.eid01,
+      e.eid,
+      e.reseid,
+      e.date,
+      e.dateText,
+      e.title,
+      e.place,
+      e.time,
+      e.timeText,
+      e.startAt,
+      e.endAt,
+      e.literacies,
+      e.dateLabel,
+      e.weekdayLabel,
+      e.hasConflict
+    ])
   ]);
   if (unchanged('calendar', sig, grid)) return;
 
   $('#calendarCount').textContent = String(events.length);
-  $('#calMonth').textContent = `${S.calYear} 年 ${S.calMonth + 1} 月`;
+  $('#calMonth').textContent = tf('cal_month_fmt', { y: S.calYear, m: S.calMonth + 1 });
 
   const byDate = new Map();
   for (const ev of events) {
@@ -1254,7 +1325,7 @@ function renderCalendar(snap) {
   const daysInMonth = new Date(S.calYear, S.calMonth + 1, 0).getDate();
   const todayKey = dateKey(now);
 
-  let html = DAY_SHORT.map((d) => `<div class="cal-dow">${d}</div>`).join('');
+  let html = Array.from({ length: 7 }, (_, index) => `<div class="cal-dow">${esc(dayName(index))}</div>`).join('');
   for (let i = 0; i < padDays; i += 1) html += '<div class="cal-cell blank"></div>';
   for (let day = 1; day <= daysInMonth; day += 1) {
     const key = `${S.calYear}-${pad2(S.calMonth + 1)}-${pad2(day)}`;
@@ -1262,7 +1333,7 @@ function renderCalendar(snap) {
     const chips = list
       .map(
         (ev) => {
-          const lits = (ev.literacies || []).join('/');
+          const lits = (ev.literacies || []).map(literacyText).join('/');
           const litSuffix = lits ? ` [${lits}]` : '';
           const chipClass = ev.hasConflict ? 'cal-chip conflict' : 'cal-chip';
       return `<button class="${chipClass}" data-action="cal-open" data-eid="${esc(ev.eid01)}" title="${esc(`${ev.title}${litSuffix}｜${ev.place || ''}`)}"><b>${esc(ev.time || '')}</b>${esc(shorten(ev.title, 6))}</button>`;
@@ -1286,7 +1357,7 @@ function renderCalendar(snap) {
       (ev) => `
       <li class="up-item">
         <div class="up-time-col">
-          <span class="up-date">${esc(ev.dateLabel)}<b>${esc(ev.weekdayLabel)}</b></span>
+          <span class="up-date">${esc(ev.dateLabel)}<b>${esc(weekdayText(ev))}</b></span>
           <span class="up-time">${esc(ev.timeText)}</span>
         </div>
         <div class="up-main-col">
@@ -1304,9 +1375,9 @@ function renderCalendar(snap) {
 function renderAgent(snap) {
   const ai = snap?.ai || {};
   const tag = $('#agentSource');
-  if (S.agent?.source === 'ai') tag.textContent = 'AI 智慧規劃';
-  else if (S.agent?.source === 'heuristic') tag.textContent = '本機素養規則';
-  else tag.textContent = ai.ready ? `AI · ${ai.model || 'model'}` : '本機素養規則';
+  if (S.agent?.source === 'ai') tag.textContent = t('agent_source_ai');
+  else if (S.agent?.source === 'heuristic') tag.textContent = t('agent_source_rules');
+  else tag.textContent = ai.ready ? `AI · ${ai.model || 'model'}` : t('agent_source_rules');
 
   const box = $('#agentPlan');
   const plan = S.agent;
@@ -1316,7 +1387,7 @@ function renderAgent(snap) {
   }
   box.hidden = false;
 
-  $('#agentSchedule').textContent = plan.schedule ? describeScheduleEntry(plan.schedule) : '這次不建立排程';
+  $('#agentSchedule').textContent = plan.schedule ? describeScheduleEntry(plan.schedule) : t('agent_no_schedule');
 
   const picks = Array.isArray(plan.picks) ? plan.picks : [];
   $('#agentPickCount').textContent = String(picks.length);
@@ -1332,7 +1403,7 @@ function renderAgent(snap) {
           }${pick.reason ? `<span class="pick-why">${esc(pick.reason)}</span>` : ''}</li>`;
         })
         .join('')
-    : '<li class="muted">沒有挑到符合條件的講座</li>';
+    : `<li class="muted">${esc(t('agent_no_pick'))}</li>`;
 
   $('#agentNote').textContent = plan.reply || '';
 }
@@ -1364,17 +1435,38 @@ function renderTargets(snap) {
 
   const sig = JSON.stringify([
     S.lang,
-    targets.map((t) => [t.eid01, t.status, t.kind, t.appnum, t.note, t.openAt])
+    targets.map((target) => [
+      target.eid01,
+      target.eid,
+      target.reseid,
+      target.rescnm,
+      target.resdat,
+      target.locale,
+      target.teachm,
+      target.literacies,
+      target.status,
+      target.kind,
+      target.canapp,
+      target.appnum,
+      target.note,
+      target.openAt
+    ]),
+    // 倒數只精確到分鐘；用分鐘桶讓文字每分鐘更新，又不會每次輪詢都重建 DOM。
+    targets.some((target) => target.openAt && target.openAt > Date.now())
+      ? Math.floor(Date.now() / 60_000)
+      : 0
   ]);
   if (unchanged('targets', sig, body)) return;
 
   body.innerHTML = targets
     .map((target) => {
-      const badge = `<span class="badge-status k-${esc(target.kind)}">${esc(target.statusText)}</span>`;
-      const openHint =
-        target.openAt && target.openAt > Date.now() && target.kind === 'muted'
-          ? `<div class="cell-sub">${esc(countdown(target.openAt))}${S.lang === 'en' ? ' until registration opens' : '後開放報名'}</div>`
-          : '';
+      const badge = `<span class="badge-status k-${esc(target.kind)}">${esc(targetStatusText(target))}</span>`;
+      const remaining = target.openAt && target.openAt > Date.now() && target.kind === 'muted'
+        ? countdownText(target.openAt)
+        : '';
+      const openHint = remaining
+        ? `<div class="cell-sub">${esc(remaining + t('telem_until_open'))}</div>`
+        : '';
       const note = target.note ? `<div class="cell-sub">${esc(target.note)}</div>` : '';
 
       const lits = target.literacies || [];
@@ -1407,7 +1499,7 @@ function renderTargets(snap) {
 
 function visibleLectures() {
   const query = S.query.trim().toLowerCase();
-  const gradStats = computeGraduationStats(S.snap);
+  const gradStats = graduationStats(S.snap);
   const deficientLiteracyNames = new Set(gradStats.deficiencies.map((d) => d.name));
 
   return S.lectures.filter((row) => {
@@ -1461,8 +1553,31 @@ function renderLectures(snap) {
     S.query,
     S.showFull,
     S.lectures.length,
-    [...watched],
-    rows.map((row) => [row.eid01, row.canapp, row.appnum, row.cnt_10, row.chk4, row.chk5, row.chk6, row.chk7])
+    [...watched].sort(),
+    // 衝堂標記取自行事曆，行程變動時必須重建清單。
+    calendarSignature(currentCalendar(snap)),
+    rows.map((row) => [
+      row.eid01,
+      row.eid,
+      row.reseid,
+      row.canapp,
+      row.appnum,
+      row.cnt_10,
+      row.chk4,
+      row.chk5,
+      row.chk6,
+      row.chk7,
+      row.chk4_flg,
+      row.chk5_flg,
+      row.chk6_flg,
+      row.chk7_flg,
+      row.rescnm,
+      row.resdat,
+      row.locale,
+      row.teachm,
+      row.sponsr,
+      row.apptim
+    ])
   ]);
   if (unchanged('lectures', sig, body)) return;
 
@@ -1471,7 +1586,7 @@ function renderLectures(snap) {
   const bridgeText = $('#lecturesBridgeText');
   if (bridge && bridgeText) {
     if (watched.size > 0) {
-      bridgeText.textContent = `目前已選取 ${watched.size} 場搶課目標，可點擊切換至排程中心設定啟動時機。`;
+      bridgeText.textContent = tf('bridge_targets_fmt', { n: watched.size });
       bridge.hidden = false;
     } else {
       bridge.hidden = true;
@@ -1481,7 +1596,7 @@ function renderLectures(snap) {
   if (!rows.length) {
     body.innerHTML = '';
     hint.style.display = '';
-    hint.textContent = S.lectures.length ? '沒有符合篩選條件的講座。' : '尚未取得講座清單，請稍候或點擊重新整理。';
+    hint.textContent = S.lectures.length ? t('lectures_empty_filter') : t('lectures_empty_none');
     return;
   }
   hint.style.display = 'none';
@@ -1495,9 +1610,10 @@ function renderLectures(snap) {
       const actions = [];
       const isWatched = watched.has(row.eid01);
       const isRegistered = Number(row.cnt_10 || 0) > 0;
-      const conflict = !isRegistered && checkScheduleConflict(row, S.calEvents || S.snap?.calendar || []);
+      const conflict = !isRegistered && findConflict(row, currentCalendar(), MISSING_END_FALLBACK_MS);
+      const conflictTitle = (conflict?.withTitle || t('conflict_unknown'));
       const conflictHtml = conflict
-        ? `<span class="badge-status k-conflict" title="${esc(t('conflict_title', '與已報名【{title}】時間重疊').replace('{title}', conflict.withTitle))}">${t('conflict_warn', '時段衝突')}</span>`
+        ? `<span class="badge-status k-conflict" title="${esc(tf('conflict_title', { title: conflictTitle }))}">${t('conflict_warn', '時段衝突')}</span>`
         : '';
 
       if (isRegistered) {
@@ -1527,7 +1643,7 @@ function renderLectures(snap) {
           </td>
           <td>
             <div class="cell-name">${esc(row.rescnm)}</div>
-            <div class="cell-sub">${esc(row.sponsr || '')} · 代號 ${esc(row.reseid || '')}</div>
+            <div class="cell-sub">${esc(row.sponsr || '')} · ${esc(tf('lectures_code_fmt', { code: row.reseid || '' }))}</div>
           </td>
           <td data-label="${esc(t('th_lit', '基本素養 (四力)'))}">${litBadges}</td>
           <td data-label="${esc(t('th_speaker', '演講者 / 主持人'))}">${esc(row.teachm || '-')}</td>
@@ -1546,7 +1662,7 @@ function renderLogs() {
   S.logDirty = false;
   const box = $('#logBox');
   if (!S.logs.length) {
-    box.innerHTML = '<p class="placeholder">尚無執行紀錄。</p>';
+    box.innerHTML = `<p class="placeholder">${t('logs_empty')}</p>`;
     return;
   }
   box.innerHTML = S.logs
@@ -1647,7 +1763,7 @@ async function fillForms(snap) {
     if (account.idLast4) loginForm.idLast4.value = account.idLast4;
     loginForm.remember.checked = Boolean(account.saved);
     if (account.saved) {
-      loginForm.password.placeholder = '●●●●●●●●（已儲存，留空＝使用記住密碼）';
+      loginForm.password.placeholder = t('password_saved_placeholder');
       loginForm.password.removeAttribute('required');
     } else {
       loginForm.password.placeholder = '';
@@ -1937,12 +2053,6 @@ document.addEventListener('click', (event) => {
     return;
   }
 
-  if (action === 'toggle-side') {
-    const side = $('#sidePanel');
-    if (side) side.classList.toggle('open');
-    return;
-  }
-
   if (action === 'toggle-grad-history') {
     const panel = $('#gradHistoryPanel');
     panel.hidden = !panel.hidden;
@@ -2174,12 +2284,12 @@ document.addEventListener('click', (event) => {
   }
 
   if (action === 'cal-open') {
-    const events = Array.isArray(S.calEvents) ? S.calEvents : S.snap?.calendar || [];
+    const events = currentCalendar();
     const ev = events.find((item) => item.eid01 === button.dataset.eid);
     if (ev) {
-      const lits = (ev.literacies || []).join('、');
+      const lits = (ev.literacies || []).map(literacyText).join(t('list_sep'));
       const litText = lits ? ` [${lits}]` : '';
-      toast(`${ev.title}${litText}｜${ev.dateLabel}（${ev.weekdayLabel}）${ev.timeText}｜${ev.place || ''}`, 'ok');
+      toast(`${ev.title}${litText}｜${ev.dateLabel}（${weekdayText(ev)}）${ev.timeText}｜${ev.place || ''}`, 'ok');
     }
     return;
   }
@@ -2313,7 +2423,7 @@ $('#loginForm')?.username?.addEventListener('input', (event) => {
   const isSavedUser = Boolean(S.snap?.account?.saved && S.snap?.account?.username === typed);
   if (isSavedUser) {
     if (!loginForm.password.value) {
-      loginForm.password.placeholder = '●●●●●●●●（已儲存，留空＝使用記住密碼）';
+      loginForm.password.placeholder = t('password_saved_placeholder');
       loginForm.password.removeAttribute('required');
       loginForm.remember.checked = true;
     }

@@ -37,13 +37,13 @@ class _TargetsScreenState extends State<TargetsScreen> {
                 largeTitle: Text(I18n.t('targets_title'), style: const TextStyle(color: AppColors.textPrimary)),
                 trailing: CupertinoButton(
                   padding: EdgeInsets.zero,
-                  child: Text(I18n.t('clear_finished'), style: const TextStyle(fontSize: 13, color: AppColors.textSecondary)),
                   onPressed: targets.isEmpty
                       ? null
                       : () {
                           HapticFeedback.lightImpact();
                           widget.engine.clearTargets();
                         },
+                  child: Text(I18n.t('clear_finished'), style: const TextStyle(fontSize: 13, color: AppColors.textSecondary)),
                 ),
               ),
 
@@ -292,11 +292,11 @@ class _TargetsScreenState extends State<TargetsScreen> {
               const Spacer(),
               CupertinoButton(
                 padding: EdgeInsets.zero,
-                child: const Icon(CupertinoIcons.trash, size: 16, color: AppColors.textMuted),
                 onPressed: () {
                   HapticFeedback.lightImpact();
                   widget.engine.removeTarget(eid01);
                 },
+                child: const Icon(CupertinoIcons.trash, size: 16, color: AppColors.textMuted),
               ),
             ],
           ),

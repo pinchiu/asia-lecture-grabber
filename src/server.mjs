@@ -10,23 +10,26 @@
  *   GET  /api/registered        已報名清單
  *   POST /api/targets           加入目標
  *   POST /api/targets/remove    移除目標
+ *   DELETE /api/targets/:id     移除目標（REST 形式）
  *   POST /api/targets/clear     清除已完成目標
  *   POST /api/engine/start      開始搶課
  *   POST /api/engine/stop       停止搶課
- *   POST /api/config            儲存設定
+ *   GET  /api/config            讀取設定（API Key 已遮罩）
+ *   POST|PUT /api/config        儲存設定
  *   POST /api/ai/plan           AI / 規則挑課
  *   POST /api/register          手動報名
  *   POST /api/cancel            退選
  *   GET  /api/calendar          行事曆 JSON
  *   GET  /api/calendar.ics      行事曆 iCal (.ics) 訂閱與匯出
- *   POST /api/schedule          排程管理
+ *   GET  /api/schedule          讀取排程
+ *   POST|PUT /api/schedule      排程管理
  *   GET  /api/logs?since=N      增量日誌
  *   POST /api/logs/clear        清空日誌
  */
 
 import http from 'node:http';
 import net from 'node:net';
-import { readFile } from 'node:fs/promises';
+import { readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as defaultApi from './asia.mjs';
@@ -56,9 +59,11 @@ const MIME = {
 
 function sendJson(res, status, data) {
   const body = JSON.stringify(data);
+  // 保留呼叫端已設定之快取策略（例如 GET /api/mcp 的 public, max-age=60），
+  // 僅在尚未設定時才補上 no-store，避免 API 回應被瀏覽器或代理快取。
+  if (!res.getHeader('Cache-Control')) res.setHeader('Cache-Control', 'no-store');
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
     'Content-Length': Buffer.byteLength(body)
   });
   res.end(body);
@@ -118,6 +123,23 @@ function isLoopbackHostname(hostname) {
 }
 
 /**
+ * 偵測原始 URL 中任何經解碼後仍為 `..` 的路徑片段。
+ *
+ * WHATWG URL 會先把 `%2e%2e` 正規化成上一層目錄，導致路徑資訊在
+ * `new URL()` 之後消失；因此必須在解析前以原始字串檢查，才能一致地
+ * 回傳 403，而不是讓攻擊樣式落入一般 404。
+ */
+function hasTraversalSegment(rawUrl) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(String(rawUrl || '').split('?')[0]);
+  } catch {
+    return false;
+  }
+  return decoded.split(/[\\/]+/).some((segment) => segment === '..');
+}
+
+/**
  * 所有變更狀態的 API 只允許：
  * 1. 無 Origin 的非瀏覽器客戶端（curl、AI Agent）。
  * 2. loopback 來源（本機網頁）。
@@ -162,6 +184,21 @@ export function createApp({
 } = {}) {
   let currentConfig = initialConfig;
 
+  /**
+   * 以最新設定取代執行期組態。
+   *
+   * 排程器儲存設定後會透過此入口回寫，確保 `currentConfig` 不會停留在
+   * 開機時載入的舊快照（例如排程開關或自動建立的排程項目）。
+   */
+  function setConfig(next) {
+    if (!next || typeof next !== 'object') return currentConfig;
+    currentConfig = next;
+    if (engine && next.engine) {
+      engine.settings = { ...engine.settings, ...next.engine };
+    }
+    return currentConfig;
+  }
+
   function publicConfig() {
     const aiConfig = currentConfig.ai || {};
     const key = String(aiConfig.apiKey || '');
@@ -170,7 +207,8 @@ export function createApp({
       notify: { ...currentConfig.notify },
       ai: {
         ...aiConfig,
-        apiKey: key ? '••••' + key.slice(-4) : ''
+        // 僅在長度足夠時保留末四碼供辨識；短金鑰一律完整遮罩，避免洩漏明文。
+        apiKey: key ? (key.length > 4 ? '••••' + key.slice(-4) : '••••') : ''
       },
       account: {
         username: String(currentConfig.account?.username || ''),
@@ -206,7 +244,7 @@ export function createApp({
   function snapshot() {
     return {
       now: Date.now(),
-      baseUrl: apiAdapter.BASE_URL,
+      baseUrl: apiAdapter.getBaseUrl?.() || defaultApi.BASE_URL,
       session: engine.sessionView(),
       engine: engine.getState(),
       notify: { ...currentConfig.notify },
@@ -246,9 +284,25 @@ export function createApp({
 
     try {
       // 所有變更狀態的 API 一律檢查 Origin 與 JSON Content-Type，避免跨站簡單請求代為操作。
-      if (method === 'POST') {
+      // DELETE 不帶內容型別，只需驗證 Origin；PUT 與 POST 皆須為 JSON。
+      if (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') {
         assertAllowedOrigin(req);
+      }
+      if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
         assertJsonContentType(req);
+      }
+
+      // REST 形式的目標移除：DELETE /api/targets/:id
+      const deleteTarget = /^\/api\/targets\/([^/]+)$/.exec(pathname);
+      if (method === 'DELETE' && deleteTarget) {
+        let eid01;
+        try {
+          eid01 = decodeURIComponent(deleteTarget[1]);
+        } catch {
+          return fail(res, '目標代號格式不正確');
+        }
+        engine.removeTarget(eid01);
+        return ok(res, { ok: true, removed: eid01 });
       }
 
       switch (route) {
@@ -387,7 +441,12 @@ export function createApp({
           return ok(res, { ok: true });
         }
 
-        case 'POST /api/config': {
+        case 'GET /api/config': {
+          return ok(res, { config: publicConfig(), engine: { ...engine.settings } });
+        }
+
+        case 'POST /api/config':
+        case 'PUT /api/config': {
           const body = await readJson(req);
           const patch = {};
 
@@ -496,7 +555,12 @@ export function createApp({
           return res.end(icsText);
         }
 
-        case 'POST /api/schedule': {
+        case 'GET /api/schedule': {
+          return ok(res, { schedule: scheduler.view() });
+        }
+
+        case 'POST /api/schedule':
+        case 'PUT /api/schedule': {
           const body = await readJson(req);
           if (body.enabled !== undefined) scheduler.setEnabled(body.enabled);
           if (Array.isArray(body.entries)) scheduler.replace(body.entries);
@@ -595,7 +659,8 @@ export function createApp({
           );
           res.setHeader('Mcp-Protocol-Version', '2026-07-28');
           if (response === null) {
-            res.writeHead(204);
+            // JSON-RPC 通知（notification）依 MCP HTTP 傳輸規範回 202 Accepted，且不帶內容。
+            res.writeHead(202);
             return res.end();
           }
           return ok(res, response);
@@ -629,8 +694,27 @@ export function createApp({
       return;
     }
     const targetFile = file === root ? path.join(root, 'index.html') : file;
+
+    // 以 realpath 再做一次邊界檢查：public/ 內的符號連結不得指向外部檔案。
+    let realRoot;
+    let realTarget;
     try {
-      const data = await readFile(targetFile);
+      realRoot = await realpath(root);
+      realTarget = await realpath(targetFile);
+    } catch {
+      // 目標或公開目錄不存在時一律視為找不到，避免洩漏檔案系統結構。
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Not found');
+      return;
+    }
+    if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Forbidden');
+      return;
+    }
+
+    try {
+      const data = await readFile(realTarget);
       res.writeHead(200, {
         'Content-Type': MIME[path.extname(targetFile).toLowerCase()] || 'application/octet-stream',
         'Cache-Control': 'no-store'
@@ -643,6 +727,11 @@ export function createApp({
   }
 
   const server = http.createServer((req, res) => {
+    if (hasTraversalSegment(req.url)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Forbidden');
+      return;
+    }
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     if (url.pathname.startsWith('/api/')) {
       handleApi(req, res, url).catch((err) => fail(res, err?.message || '伺服器錯誤', 500));
@@ -664,6 +753,7 @@ export function createApp({
     serveStatic,
     autoLogin,
     snapshot,
+    setConfig,
     getConfig: () => currentConfig
   };
 }
@@ -681,6 +771,9 @@ export async function startServer({
   let { engine, config } = await createRuntime({ storage, api: apiAdapter });
   const flushState = bindStatePersistence(engine, storage);
 
+  // 先宣告 app，讓排程器的 onSave 能在 createApp 之後回寫最新設定。
+  let app = null;
+
   const scheduler = new Scheduler({
     enabled: config.schedule?.enabled !== false,
     entries: config.schedule?.entries || [],
@@ -691,6 +784,8 @@ export async function startServer({
         .saveConfig({ schedule })
         .then((next) => {
           config = next;
+          // 同步執行期組態，避免 /api/state 或後續儲存仍使用開機時的舊排程。
+          app?.setConfig(next);
         })
         .catch((err) => console.error('[schedule] 儲存失敗：', err.message));
     }
@@ -701,7 +796,7 @@ export async function startServer({
   }, 10_000);
   schedulerTimer.unref();
 
-  const app = createApp({
+  app = createApp({
     engine,
     scheduler,
     storage,

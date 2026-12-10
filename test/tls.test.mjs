@@ -558,6 +558,22 @@ describe('tls.mjs fetchAndVerifyIntermediateCa 鏈路驗證', () => {
     ]);
   });
 
+  test('葉憑證本身沒有 AIA 時，仍可從原始輸入的明文提示取得候選網址', async () => {
+    const attempted = [];
+    const candidate = await fetchAndVerifyIntermediateCa({
+      // 根憑證沒有 AIA 擴充，候選網址以明文附加在 PEM 之後（憑證檔註解的同類情境）
+      leaf: Buffer.from(`${TEST_ROOT_CA_PEM}\nhttp://candidates.test/root-copy.crt`, 'utf8'),
+      download: async (url) => {
+        attempted.push(url);
+        return TEST_ROOT_CA_PEM;
+      },
+      rootCerts: [TEST_ROOT_CA_PEM]
+    });
+
+    assert.equal(candidate, TEST_ROOT_CA_PEM);
+    assert.deepEqual(attempted, ['http://candidates.test/root-copy.crt']);
+  });
+
   test('safeVerify 對非法公鑰一律回傳 false，不得拋出例外', () => {
     const cert = new crypto.X509Certificate(TEST_SERVER_CERT_PEM);
     assert.equal(safeVerify(cert, {}), false);
