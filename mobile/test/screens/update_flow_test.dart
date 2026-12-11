@@ -7,6 +7,7 @@ import 'package:asia_lecture_grabber/backend/update_service.dart';
 import 'package:asia_lecture_grabber/config/constants.dart';
 import 'package:asia_lecture_grabber/config/i18n.dart';
 import 'package:asia_lecture_grabber/main.dart';
+import 'package:asia_lecture_grabber/screens/lectures_screen.dart';
 import 'package:asia_lecture_grabber/screens/settings_screen.dart';
 
 /// 測試用引擎：阻斷任何真實網路請求，僅保留記憶體狀態。
@@ -129,6 +130,57 @@ void main() {
     await tester.tap(find.byIcon(CupertinoIcons.back));
     await tester.pumpAndSettle();
     expect(find.byType(SettingsScreen), findsNothing);
+  });
+
+  testWidgets('啟動時尚無可用更新不得讓 Stack 收縮為 0x0（v1.5.0 全黑畫面回歸測試）', (tester) async {
+    // 不注入更新通知器（等於 initialUpdateNotifier: null），模擬 App 剛啟動、
+    // 尚未查到新版本時的預設狀態。
+    final engine = _FakeGrabEngine();
+
+    await tester.pumpWidget(
+      CupertinoApp(
+        home: HomeScreen(
+          engine: engine,
+          enableStartupUpdateCheck: false,
+        ),
+      ),
+    );
+    await tester.pump();
+
+    // 無更新時更新提示列回傳 SizedBox.shrink，過去會讓 Stack(loose) 收縮為
+    // Size(0, 0)，導致 PageView 全黑並使底部導覽列出現負數 BoxConstraints。
+    expect(tester.takeException(), isNull);
+    expect(find.byKey(const ValueKey('update-banner')), findsNothing);
+
+    final pageView = find.byType(PageView);
+    expect(pageView, findsOneWidget);
+
+    final pageViewSize = tester.getSize(pageView);
+    expect(pageViewSize.width, greaterThan(300));
+    expect(pageViewSize.height, greaterThan(500));
+
+    // 第一個分頁必須實際完成佈局且具有非零尺寸，才代表畫面沒有全黑。
+    final lecturesScreen = find.byType(LecturesScreen);
+    expect(lecturesScreen, findsOneWidget);
+    expect(lecturesScreen.hitTestable(), findsOneWidget);
+
+    final lecturesSize = tester.getSize(lecturesScreen);
+    expect(lecturesSize.width, greaterThan(0));
+    expect(lecturesSize.height, greaterThan(0));
+
+    // 底部毛玻璃導覽列的四個分頁標籤都必須正常渲染。
+    final navBar = find.byWidgetPredicate(
+      (widget) => widget.runtimeType.toString() == '_IosTransparentGlassNavBar',
+    );
+    expect(navBar, findsOneWidget);
+
+    for (final label in <String>['講座情報', '搶課排程', '個人行程', '系統設定']) {
+      expect(
+        find.descendant(of: navBar, matching: find.text(label)),
+        findsOneWidget,
+        reason: '底部導覽列應顯示分頁標籤：$label',
+      );
+    }
   });
 
   testWidgets('下載安裝全程固定於更新卡片內，依實際位元組顯示百分比、處理權限重試並以綠色勾選完成', (tester) async {

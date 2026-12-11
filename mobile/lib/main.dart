@@ -172,6 +172,11 @@ class _HomeScreenState extends State<HomeScreen> {
         return CupertinoPageScaffold(
           backgroundColor: AppColors.background,
           child: Stack(
+            // 必須為 expand：若 Stack 內出現 0x0 的非定位子元件（例如更新提示列在
+            // 尚無可用版本時回傳的 SizedBox.shrink），Stack 會以 loose 模式收縮為
+            // Size(0, 0)，連帶讓 Positioned.fill 的 PageView 與底部導覽列寬度歸零，
+            // 造成整個主畫面全黑且導覽列出現負數 BoxConstraints。
+            fit: StackFit.expand,
             children: [
               // 全螢幕透底 PageView（內容可滑入底部毛玻璃下方）
               Positioned.fill(
@@ -194,23 +199,25 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
 
               // 底部新版本在線更新提示列 (Bottom in-app update banner)
-              ValueListenableBuilder<ReleaseInfo?>(
-                valueListenable: _availableUpdate,
-                builder: (context, info, _) {
-                  if (info == null || !info.hasUpdate) {
-                    return const SizedBox.shrink();
-                  }
-                  return Positioned(
-                    left: 16,
-                    right: 16,
-                    bottom: 66,
-                    child: _UpdateBanner(
+              // Positioned 必須永遠是 Stack 的直接子元件；ValueListenableBuilder 僅負責
+              // 決定內容是否顯示，避免在無更新時由 0x0 的非定位子元件主導 Stack 尺寸。
+              Positioned(
+                left: 16,
+                right: 16,
+                bottom: 66,
+                child: ValueListenableBuilder<ReleaseInfo?>(
+                  valueListenable: _availableUpdate,
+                  builder: (context, info, _) {
+                    if (info == null || !info.hasUpdate) {
+                      return const SizedBox.shrink();
+                    }
+                    return _UpdateBanner(
                       info: info,
                       engine: widget.engine,
                       availableUpdate: _availableUpdate,
-                    ),
-                  );
-                },
+                    );
+                  },
+                ),
               ),
 
               // 底部懸浮貼底之 iOS 原生液態磨砂毛玻璃導覽列（支援左右滑動與直接手指拖拉滑塊特效）
@@ -397,7 +404,9 @@ class _IosTransparentGlassNavBarState extends State<_IosTransparentGlassNavBar> 
               builder: (context, constraints) {
                 final totalWidth = constraints.maxWidth;
                 final tabWidth = totalWidth / tabs.length;
-                final gliderWidth = tabWidth - 10;
+                // 寬度必須夾在非負值：極窄畫布或尚未完成佈局時 tabWidth 可能小於 10，
+                // 未夾住會產生負的 gliderWidth 並在 Positioned 內丟出 BoxConstraints 例外。
+                final gliderWidth = (tabWidth - 10).clamp(0.0, double.infinity);
 
                 return GestureDetector(
                   behavior: HitTestBehavior.opaque,
@@ -430,7 +439,10 @@ class _IosTransparentGlassNavBarState extends State<_IosTransparentGlassNavBar> 
                           currentPage = widget.pageController.page!;
                         }
 
-                        final gliderLeft = (currentPage * tabWidth + 5).clamp(5.0, totalWidth - gliderWidth - 5);
+                        // 左緣上限同樣先夾住非負下限，避免 totalWidth 極小時
+                        // clamp 上下界顛倒（5.0 > 上限）而拋出例外。
+                        final maxLeft = (totalWidth - gliderWidth - 5).clamp(5.0, double.infinity);
+                        final gliderLeft = (currentPage * tabWidth + 5).clamp(5.0, maxLeft);
 
                         return Stack(
                           alignment: Alignment.centerLeft,

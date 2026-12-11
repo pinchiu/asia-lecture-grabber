@@ -353,5 +353,5 @@ asia-lecture-grabber/
 ## Developer and Version Information
 
 - Repository: [https://github.com/pinchiu/asia-lecture-grabber.git](https://github.com/pinchiu/asia-lecture-grabber.git)
-- Version: 1.5.0
+- Version: 1.5.1
 - License: For personal course-selection assistance use
